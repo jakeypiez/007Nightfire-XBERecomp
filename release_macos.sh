@@ -43,7 +43,12 @@ DXC="$(find_lib libdxcompiler.dylib)" || {
 }
 
 rm -rf "${STAGE}" "${ZIP}"
-mkdir -p "${MACOS}" "${STAGE}/assets"
+mkdir -p "${MACOS}" "${APP}/Contents/Resources" "${STAGE}/assets"
+
+# Bundle macOS app icon if present
+if [ -f "resources/macos/AppIcon.icns" ]; then
+    cp -f "resources/macos/AppIcon.icns" "${APP}/Contents/Resources/AppIcon.icns"
+fi
 
 # Bundle executable, runtimes, shaders, and first-start compiler (excluding work/ and any game dylibs)
 cp -f "${OUT}/nightfire" "${MACOS}/nightfire"
@@ -84,6 +89,8 @@ cat > "${APP}/Contents/Info.plist" << 'EOF'
     <string>007 Nightfire</string>
     <key>CFBundleExecutable</key>
     <string>nightfire</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.nightfire.xbercomp</string>
     <key>CFBundleInfoDictionaryVersion</key>

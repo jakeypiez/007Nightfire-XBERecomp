@@ -50,9 +50,13 @@ constexpr uint32_t kPageMessage = 0x95820;
 constexpr uint32_t kSetLabel = 0x18;  // (text, string id): the text when given, else the string
 constexpr uint32_t kPressed = 0x4B;   // page message (button, 0), as 0x70FE0 posts it
 constexpr uint32_t kUpdate = 0x50;    // page handler message, each frame
+constexpr uint32_t kSetFlags = 0x2B;  // widget flags message; handlers call 0x73A10 and read [page+0xAC]
+constexpr uint32_t kDelayedQueueRet = 0x7332E;  // return address inside 0x732F0 (delayed widget queue)
 // widgets and pages
 constexpr uint32_t kId = 0x18;
 constexpr uint32_t kParent = 0x0C;
+constexpr uint32_t kWidgetType = 0x7B;
+constexpr uint8_t kPageType = 0x08;
 constexpr uint32_t kPageFocus = 0xAC;
 constexpr uint32_t kEventSlots = 0x7C;  // animations played on focus, press and the like
 constexpr uint32_t kEventSlotCount = 6;
@@ -211,17 +215,72 @@ X86_FUNC(sub_00092C40) {
     g_codenames = {ctx.eax, {}};
 }
 
+bool ValidGuestPtr(uint32_t p) {
+    return (p >= mem::kUserLow && p < mem::kUserHigh) ||
+           (p >= mem::kContiguousBase && p < mem::kContiguousBase + mem::kPhysicalSize) ||
+           (p >= mem::kSystemBase && p < mem::kSystemBase + mem::kSystemSize);
+}
+
+// Child widget types recognized by 0x73A10 when walking up to the owning page (type 8)
+bool IsChildWidgetType(uint8_t t) {
+    switch (t) {
+        case 1:
+        case 2:
+        case 3:
+        case 5:
+        case 6:
+        case 9:
+        case 0xA:
+        case 0xB:
+        case 0xC:
+        case 0x72:
+        case 0xC8:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint32_t FindWidgetPage(uint32_t widget) {
+    uint32_t cur = widget;
+    for (int hop = 0; hop < 16; hop++) {
+        if (!ValidGuestPtr(cur)) return 0;
+        uint32_t parent = R32(cur + kParent);
+        if (!ValidGuestPtr(parent)) return 0;
+        if (G<uint8_t>(parent + kWidgetType) == kPageType) return parent;
+        cur = parent;
+    }
+    return 0;
+}
+
 // a widget's message, cdecl (widget, message, a, b): CODENAMES' are kept for QUIT, and QUIT pressed on the main
-// menu asks to exit
+// menu asks to exit. Also guards against stale delayed-queue or kSetFlags messages reaching a detached widget whose
+// owning page (0x73A10) is already gone, which would otherwise dereference [0 + 0xAC] on modern OS guard pages.
 X86_EXTERN_FUNC(__imp__sub_00072630);
 X86_FUNC(sub_00072630) {
+    uint32_t caller = R32(ctx.esp);
     uint32_t widget = R32(ctx.esp + 4);
     uint32_t message = R32(ctx.esp + 8);
     uint32_t a = R32(ctx.esp + 12);
     uint32_t b = R32(ctx.esp + 16);
+    if (!ValidGuestPtr(widget)) {
+        if (widget) LOGW("menu: dropped message 0x%X to invalid widget %08X (caller %08X)", message, widget, caller);
+        ctx.eax = 0;
+        ctx.esp += 4;
+        return;
+    }
+    uint8_t type = G<uint8_t>(widget + kWidgetType);
+    if (IsChildWidgetType(type) && FindWidgetPage(widget) == 0 &&
+        (caller == kDelayedQueueRet || message == kSetFlags)) {
+        LOGW("menu: dropped message 0x%X to detached widget %08X (type %u, caller %08X)", message, widget,
+             unsigned(type), caller);
+        ctx.eax = 0;
+        ctx.esp += 4;
+        return;
+    }
     if (widget && widget == g_codenames.widget) g_codenames.sent.push_back({message, a, b});
     game::LatchScoreMessage(widget, message, a, b);
-    bool quit = message == kPressed && b == 0 && widget && a && R32(a + kId) == kQuitId &&
+    bool quit = message == kPressed && b == 0 && widget && a && ValidGuestPtr(a) && R32(a + kId) == kQuitId &&
                 R32(a + kParent) == widget && R32(widget + kId) == kMainMenuId;
     __imp__sub_00072630(ctx, base);
     if (quit && !g_asking) AskToQuit(ctx, widget);

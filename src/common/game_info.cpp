@@ -110,6 +110,11 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
 #else
 void ApplyMenuCursor() {
     static SDL_Cursor* arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    if (!app::WindowFocused() || app::WindowMinimized()) {
+        SDL_SetCursor(arrow);
+        SDL_ShowCursor();
+        return;
+    }
     if (app::MenuOpen()) {
         SDL_SetCursor(arrow);
         SDL_ShowCursor();
@@ -143,6 +148,9 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t, intptr_t* result)
         const auto& ev = *reinterpret_cast<const SDL_Event*>(wp);
         input::OnSdlEvent(&ev);
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+#ifdef __APPLE__
+            if (ev.key.mod & SDL_KMOD_GUI) return false;
+#endif
             int vk = input::ScancodeToVk(int(ev.key.scancode));
             if (vk && input::PanelKey(vk)) {
                 app::ToggleMenu();

@@ -203,6 +203,7 @@ std::thread::id g_main_thread;
 uint32_t g_user_event = 0;
 
 std::atomic<bool> g_visible{false};
+std::atomic<bool> g_ever_shown{false};
 std::atomic<bool> g_focused{false};
 std::atomic<bool> g_minimized{false};
 std::atomic<int> g_pixel_w{1280}, g_pixel_h{720};
@@ -248,10 +249,23 @@ void SyncWindowMetrics() {
     SDL_DisplayID id = SDL_GetDisplayForWindow(g_window);
     if (id) g_display_id.store(uint32_t(id), std::memory_order_relaxed);
     SDL_WindowFlags flags = SDL_GetWindowFlags(g_window);
-    g_visible.store(!(flags & SDL_WINDOW_HIDDEN), std::memory_order_relaxed);
+    bool shown = !(flags & SDL_WINDOW_HIDDEN);
+    if (shown) g_ever_shown.store(true, std::memory_order_relaxed);
+    g_visible.store(shown, std::memory_order_relaxed);
     g_minimized.store((flags & SDL_WINDOW_MINIMIZED) != 0, std::memory_order_relaxed);
-    g_focused.store((flags & SDL_WINDOW_INPUT_FOCUS) != 0 && !(flags & SDL_WINDOW_MINIMIZED),
+    g_focused.store((flags & SDL_WINDOW_INPUT_FOCUS) != 0 && !(flags & SDL_WINDOW_MINIMIZED) && shown,
                     std::memory_order_relaxed);
+}
+
+void ReleaseDesktopInput() {
+    static SDL_Cursor* arrow = nullptr;
+    if (!arrow) arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    if (g_window) {
+        SDL_SetWindowRelativeMouseMode(g_window, false);
+        SDL_StopTextInput(g_window);
+    }
+    if (arrow) SDL_SetCursor(arrow);
+    SDL_ShowCursor();
 }
 
 void DumpThreads() {
@@ -323,11 +337,28 @@ void ApplyNow() {
     if (s.display_mode == DisplayMode::Windowed) {
         SDL_SetWindowFullscreen(g_window, false);
         SDL_SetWindowBordered(g_window, true);
-        int lw = std::max(320, int(std::lround(out.width / scale)));
-        int lh = std::max(240, int(std::lround(out.height / scale)));
-        SDL_SetWindowSize(g_window, lw, lh);
         SDL_Rect usable{};
-        if (disp && SDL_GetDisplayUsableBounds(disp, &usable)) {
+        bool have_usable = disp && SDL_GetDisplayUsableBounds(disp, &usable) && usable.w > 0 && usable.h > 0;
+        int lw = 0, lh = 0;
+        if (s.width && s.height) {
+            lw = std::max(320, int(std::lround(out.width / scale)));
+            lh = std::max(240, int(std::lround(out.height / scale)));
+            if (have_usable) {
+                lw = std::min(lw, std::max(320, usable.w - 32));
+                lh = std::min(lh, std::max(240, usable.h - 48));
+            }
+        } else if (have_usable) {
+            // Auto resolution in Windowed mode: fit a clean 16:9 window inside the usable desktop area
+            int max_w = std::max(640, int(usable.w * 0.82));
+            int max_h = std::max(360, int(usable.h * 0.82));
+            lw = std::min(max_w, max_h * 16 / 9);
+            lh = lw * 9 / 16;
+        } else {
+            lw = 1280;
+            lh = 720;
+        }
+        SDL_SetWindowSize(g_window, lw, lh);
+        if (have_usable) {
             int x = usable.x + std::max(0, (usable.w - lw) / 2);
             int y = usable.y + std::max(0, (usable.h - lh) / 2);
             SDL_SetWindowPosition(g_window, x, y);
@@ -439,7 +470,7 @@ void RequestRelativeMouse(bool enabled) { PushUserEvent(kEvRelativeMouse, reinte
 void RequestTextInput(bool enabled) { PushUserEvent(kEvTextInput, reinterpret_cast<void*>(uintptr_t(enabled ? 1 : 0))); }
 void* SplashWindow() { return g_splash_window; }
 void SetSplashWindow(void* window) { g_splash_window = static_cast<SDL_Window*>(window); }
-bool WindowVisible() { return g_visible.load(std::memory_order_relaxed); }
+bool WindowVisible() { return g_ever_shown.load(std::memory_order_relaxed); }
 bool WindowFocused() { return g_focused.load(std::memory_order_relaxed) && !g_minimized.load(std::memory_order_relaxed); }
 bool WindowMinimized() { return g_minimized.load(std::memory_order_relaxed); }
 void GetClientPixelSize(int& width, int& height) {
@@ -717,6 +748,14 @@ int RunHostMain(int argc, char** argv) {
     SetCommandLine(argc, argv);
     InstallCrashHandlers();
 
+#ifdef __APPLE__
+    // Keep borderless fullscreen on the regular macOS desktop Space so Cmd+Tab, Mission Control,
+    // Cmd+H, and Cmd+M switch cleanly and instantaneously without Space-slide lag or swapchain storms.
+    SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+    SDL_SetHint(SDL_HINT_MAC_PRESS_AND_HOLD, "0");
+    SDL_SetHint(SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK, "0");
+#endif
+
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -862,12 +901,17 @@ int RunHostMain(int argc, char** argv) {
                     }
                     break;
                 case kEvRelativeMouse:
-                    if (g_window) SDL_SetWindowRelativeMouseMode(g_window, ev.user.data1 != nullptr);
+                    if (g_window) {
+                        bool enable = ev.user.data1 != nullptr && WindowFocused() && !WindowMinimized();
+                        SDL_SetWindowRelativeMouseMode(g_window, enable);
+                    }
                     break;
                 case kEvTextInput:
                     if (g_window) {
-                        if (ev.user.data1 != nullptr) SDL_StartTextInput(g_window);
-                        else SDL_StopTextInput(g_window);
+                        if (ev.user.data1 != nullptr && WindowFocused() && !WindowMinimized())
+                            SDL_StartTextInput(g_window);
+                        else
+                            SDL_StopTextInput(g_window);
                     }
                     break;
             }
@@ -892,16 +936,57 @@ int RunHostMain(int argc, char** argv) {
             ev.type == SDL_EVENT_WINDOW_MOVED || ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
             ev.type == SDL_EVENT_WINDOW_SHOWN || ev.type == SDL_EVENT_WINDOW_HIDDEN ||
             ev.type == SDL_EVENT_WINDOW_MINIMIZED || ev.type == SDL_EVENT_WINDOW_RESTORED ||
+            ev.type == SDL_EVENT_WINDOW_OCCLUDED || ev.type == SDL_EVENT_WINDOW_EXPOSED ||
             ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED || ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             SyncWindowMetrics();
         }
+
+        if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST || ev.type == SDL_EVENT_WINDOW_MINIMIZED ||
+            ev.type == SDL_EVENT_WINDOW_HIDDEN || ev.type == SDL_EVENT_WINDOW_OCCLUDED) {
+            ReleaseDesktopInput();
+        } else if (ev.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+            if (!g_window || !SDL_GetWindowRelativeMouseMode(g_window)) {
+                static SDL_Cursor* arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+                if (arrow) SDL_SetCursor(arrow);
+                SDL_ShowCursor();
+            }
+        } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED || ev.type == SDL_EVENT_WINDOW_RESTORED ||
+                   ev.type == SDL_EVENT_WINDOW_SHOWN) {
+            if (WindowFocused() && kGame.message) {
+                intptr_t res = 0;
+                kGame.message(g_window, kMsgSetCursor, 0, 0, &res);
+            }
+        }
+
+#ifdef __APPLE__
+        if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && (ev.key.mod & SDL_KMOD_GUI)) {
+            if (ev.key.scancode == SDL_SCANCODE_Q) {
+                running = false;
+                return;
+            }
+            if (ev.key.scancode == SDL_SCANCODE_M && g_window) {
+                ReleaseDesktopInput();
+                SDL_MinimizeWindow(g_window);
+                return;
+            }
+            if (ev.key.scancode == SDL_SCANCODE_RETURN && g_window) {
+                Settings& s = Get();
+                s.display_mode =
+                    (s.display_mode == DisplayMode::Windowed) ? DisplayMode::Borderless : DisplayMode::Windowed;
+                ApplyNow();
+                Save();
+                return;
+            }
+        }
+#endif
 
         if (kGame.message) {
             intptr_t res = 0;
             if (kGame.message(g_window, kMsgSdlEvent, uintptr_t(&ev), 0, &res)) return;
         }
 
-        if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F3) {
+        if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F3 &&
+            !(ev.key.mod & (SDL_KMOD_GUI | SDL_KMOD_CTRL | SDL_KMOD_ALT))) {
             DumpThreads();
         }
     };

@@ -26,6 +26,7 @@ settings.toml
 .vs/
 .vscode/
 .idea/
+.DS_Store
 
 # Local temporary folder
 .local

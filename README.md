@@ -19,6 +19,7 @@ The latest version of [007Nightfire-XBERecomp](https://github.com/TGP482/007Nigh
 - Place your game files (`.iso` or extracted `default.xbe` / `Driving.xbe` and folders) in the `assets` folder beside `007 Nightfire.app` (or beside `nightfire`).
 - Open `007 Nightfire.app` (or run `./out/build/macos-release/nightfire`). First launch translates and compiles both game images to native ARM64 (`nightfire.dylib` and `driving.dylib`) in ~30 seconds, then starts the game with Vulkan (MoltenVK / Metal), FSR 3 upscaling, and SDL3 CoreAudio.
 - Recomp Settings can be opened with <kbd>F10</kbd> (or from the in-game pause menu).
+- Desktop switching shortcuts: <kbd>Cmd</kbd>+<kbd>Tab</kbd> (switch apps seamlessly on the same desktop Space), <kbd>Cmd</kbd>+<kbd>H</kbd> (hide), <kbd>Cmd</kbd>+<kbd>M</kbd> (minimize), <kbd>Cmd</kbd>+<kbd>Return</kbd> (toggle Borderless / Windowed), and <kbd>Cmd</kbd>+<kbd>Q</kbd> (quit).
 <img width="1920" height="1080" alt="{2E9B3714-033E-4572-A951-EBC7EEA5EE87}" src="https://github.com/user-attachments/assets/820f864a-ac8d-4ab6-a5d6-f497eeb799a5" />
 
 ## Features

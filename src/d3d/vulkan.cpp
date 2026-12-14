@@ -886,7 +886,9 @@ private:
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
     bool vsync_ = true;
-    bool swap_stale_ = false;  // out of date or suboptimal: made again at the next present
+    bool swap_stale_ = false;  // out of date: must recreate before next present
+    bool swap_suboptimal_ = false;  // suboptimal: recreate if extent changed or throttled
+    std::chrono::steady_clock::time_point last_suboptimal_recreate_{};
     bool minimized_ = false;
     VkDescriptorPool ui_pool_ = VK_NULL_HANDLE;
     bool ui_ready_ = false;
@@ -3461,7 +3463,22 @@ void VulkanBackend::ResizeSwap() {
     minimized_ = !w || !h;
     if (minimized_) return;
     bool same = w == bb_w_ && h == bb_h_ && vsync == vsync_ && hdr == hdr_want_;
-    if (swapchain_ && !swap_stale_ && same) return;
+    if (swapchain_ && !swap_stale_ && same) {
+        if (!swap_suboptimal_) return;
+        // On MoltenVK, VK_SUBOPTIMAL_KHR can fire repeatedly during macOS window transitions even when
+        // the drawable extent is unchanged. Recreate immediately if the surface extent actually differs,
+        // otherwise throttle suboptimal-only rebuilds to prevent 120 Hz vkDeviceWaitIdle storms.
+        VkSurfaceCapabilitiesKHR caps{};
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_, surface_, &caps) == VK_SUCCESS &&
+            caps.currentExtent.width == bb_w_ && caps.currentExtent.height == bb_h_) {
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_suboptimal_recreate_ < std::chrono::milliseconds(250)) {
+                swap_suboptimal_ = false;
+                return;
+            }
+            last_suboptimal_recreate_ = now;
+        }
+    }
     CreateSwapChain(w, h, vsync, hdr);
 }
 
@@ -3550,6 +3567,7 @@ bool VulkanBackend::CreateSwapChain(uint32_t w, uint32_t h, bool vsync, bool hdr
     hdr_want_ = hdr;
     hdr_out_ = hdr10;
     swap_stale_ = false;
+    swap_suboptimal_ = false;
     LOGR("vulkan: swap chain %ux%u, %u images, present mode %d", bb_w_, bb_h_, n, int(ci.presentMode));
     return true;
 }
@@ -3598,7 +3616,8 @@ void VulkanBackend::UploadGammaRamp() {
 // false when the swap chain is out of date: made again at the next present, this frame not shown
 bool VulkanBackend::Acquire(VkSemaphore acquired, uint32_t& index) {
     VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
-    if (r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
+    else if (r == VK_SUBOPTIMAL_KHR) swap_suboptimal_ = true;
     if (r == VK_ERROR_DEVICE_LOST) lost_ = true;
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
@@ -3784,7 +3803,8 @@ void VulkanBackend::PresentImage(uint32_t index) {
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;
     VkResult r = vkQueuePresentKHR(queue_, &pi);
-    if (r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
+    else if (r == VK_SUBOPTIMAL_KHR) swap_suboptimal_ = true;
     if (r == VK_ERROR_DEVICE_LOST) lost_ = true;
 }
 

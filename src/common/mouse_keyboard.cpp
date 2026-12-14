@@ -864,6 +864,11 @@ void OnSdlEvent(const void* sdl_event) {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
             bool down = ev.type == SDL_EVENT_KEY_DOWN;
+#ifdef __APPLE__
+            // Ignore macOS Command shortcuts (Cmd+Tab, Cmd+H, Cmd+M, Cmd+Q, Cmd+Space, Cmd+Return)
+            // on key-down so system switching never triggers in-game binds; keep key-up to release held keys.
+            if (down && (ev.key.mod & SDL_KMOD_GUI)) break;
+#endif
             SDL_Scancode sc = ev.key.scancode;
             int vk = ScancodeToVk(int(sc));
             if (sc == SDL_SCANCODE_LSHIFT) g_lshift.store(down, std::memory_order_relaxed);
@@ -939,7 +944,10 @@ void OnSdlEvent(const void* sdl_event) {
             if (Foreground() && ev.wheel.y != 0.0f) g_wheel_ms[ev.wheel.y < 0.0f] = NowMs();
             break;
         }
-        case SDL_EVENT_WINDOW_FOCUS_LOST: {
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+        case SDL_EVENT_WINDOW_MINIMIZED:
+        case SDL_EVENT_WINDOW_HIDDEN:
+        case SDL_EVENT_WINDOW_OCCLUDED: {
             for (auto& k : g_keys) k.store(false, std::memory_order_relaxed);
             g_lshift = g_rshift = g_lctrl = g_rctrl = g_lalt = g_ralt = false;
             Settle();
