@@ -7,11 +7,18 @@ This port was created using the [Xbox XBE Recomp](https://github.com/TGP482/Xbox
 > This project does not include any game assets. You must provide the files from your own legally acquired copy of the game to install or build.
 
 ## Installation
+### Windows
 The latest version of [007Nightfire-XBERecomp](https://github.com/TGP482/007Nightfire-XBERecomp/releases) can be found in the Releases page.
 
 - Place your game files in the `assets` folder. This can be an ISO, or the extracted data files. The USA and Europe releases are supported.
 - Run `nightfire.exe`. The first start compiles the game's code for your PC, this only happens once.
 - Recomp Settings can be adjusted in the in-game options menu while the game is running, or through the Settings overlay, which is opened with <kbd>F10</kbd> by default.
+
+### macOS (Apple Silicon)
+- Install Xcode Command Line Tools (`xcode-select --install`) — required once on first launch to compile the game's code natively for Apple Silicon.
+- Place your game files (`.iso` or extracted `default.xbe` / `Driving.xbe` and folders) in the `assets` folder beside `007 Nightfire.app` (or beside `nightfire`).
+- Open `007 Nightfire.app` (or run `./out/build/macos-release/nightfire`). First launch translates and compiles both game images to native ARM64 (`nightfire.dylib` and `driving.dylib`) in ~30 seconds, then starts the game with Vulkan (MoltenVK / Metal), FSR 3 upscaling, and SDL3 CoreAudio.
+- Recomp Settings can be opened with <kbd>F10</kbd> (or from the in-game pause menu).
 <img width="1920" height="1080" alt="{2E9B3714-033E-4572-A951-EBC7EEA5EE87}" src="https://github.com/user-attachments/assets/820f864a-ac8d-4ab6-a5d6-f497eeb799a5" />
 
 ## Features
@@ -56,7 +63,7 @@ The latest version of [007Nightfire-XBERecomp](https://github.com/TGP482/007Nigh
 - **Custom Menu Cursor** - Place a `cursor.png` (or `cursor.dds`) beside the exe to replace the Windows arrow in the game's menus.
 
 ## System Requirements
-### Minimum
+### Minimum (Windows)
 - **OS**
   - Windows 10 64-bit
 - **CPU** with 2 cores and support for SSE4.2 and POPCNT
@@ -71,20 +78,29 @@ The latest version of [007Nightfire-XBERecomp](https://github.com/TGP482/007Nigh
 - **Storage**
   - 3 GB for the game files, the compiled game code, saves and shader cache
 
+### Minimum (macOS)
+- **OS**
+  - macOS 13.0 (Ventura) or newer
+- **Hardware**
+  - Apple Silicon Mac (M1 or newer, native ARM64 via Metal / MoltenVK)
+- **Memory & Storage**
+  - 8 GB RAM, 3 GB free storage
+
 ## Building
-### 1. Clone the Repository
+### Windows
+#### 1. Clone the Repository
 Clone this repository using [Git](https://git-scm.com/).
 ```
-git clone https://github.com/TGP482/007Nightfire-XBERecomp.git
+git clone https://github.com/jakeypiez/007Nightfire-XBERecomp.git
 ```
 
-### 2. Add the Required Game Files
+#### 2. Add the Required Game Files
 Place your extracted game data files in the `assets` folder. `default.xbe` must be there, with `Driving.xbe` and the `driving` and `eurocom` folders beside it.
 
 > [!NOTE]
-> Building does not support the ISO format, so the files must be extracted. ISOs only work for playing.
+> On Windows, building with `build.bat` requires extracted files. ISOs work when playing.
 
-### 3. Install Dependencies
+#### 3. Install Dependencies
 Install [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) and select the following **Workloads** and **Individual components**:
 - Desktop development with C++
 - C++ Clang tools for Windows
@@ -93,6 +109,31 @@ Install [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) and 
 > [!TIP]
 > `build.bat` offers to install the Clang and CMake components for you if they're missing.
 
-### 4. Build the Project
+#### 4. Build the Project
 - Run `build.bat`. The first build recompiles the entire game and can take 30 to 90 minutes on weaker systems.
 - When it finishes, run `out\build\release\nightfire.exe`.
+
+### macOS (Apple Silicon)
+#### 1. Install Dependencies
+```bash
+xcode-select --install
+brew install cmake ninja molten-vk vulkan-loader
+```
+
+#### 2. Clone & Build
+```bash
+git clone https://github.com/jakeypiez/007Nightfire-XBERecomp.git
+cd 007Nightfire-XBERecomp
+./build.sh
+```
+`build.sh` automatically fetches `libdxcompiler.dylib` (if not already installed), builds the native ARM64 launcher, runtimes, recompiler (`compiler/xbe_recomp`), and FidelityFX FSR 3 shaders.
+
+#### 3. Add Game Files & Play
+Place your legally acquired Xbox Nightfire `.iso` (or extracted game files) into `./assets/`, then run:
+```bash
+./out/build/macos-release/nightfire
+```
+To package a standalone `007 Nightfire.app` bundle (with bundled Vulkan/MoltenVK and DXC, requiring no Homebrew installation on other Macs):
+```bash
+./release_macos.sh
+```

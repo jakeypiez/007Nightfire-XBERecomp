@@ -1,5 +1,6 @@
 #include <cstdint>
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -7,6 +8,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include "core/win_compat.h"
+#endif
 
 #include "common/mouse_keyboard.h"
 #include "driving/pause_menu.h"
@@ -117,12 +121,22 @@ int Channel(Action action) {
 }
 
 bool Foreground() {
+#ifdef _WIN32
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     return pid == GetCurrentProcessId();
+#else
+    return input::IsForeground();
+#endif
 }
 
-bool Down(int vk) { return GetAsyncKeyState(vk) < 0; }
+bool Down(int vk) {
+#ifdef _WIN32
+    return GetAsyncKeyState(vk) < 0;
+#else
+    return input::IsKeyDown(vk);
+#endif
+}
 
 // the pause shows the menu cursor; its buttons as the pad's
 void PauseMouse(input::Pad& pad) {

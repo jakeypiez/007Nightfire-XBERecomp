@@ -1,6 +1,7 @@
 // The game in assets: its files, or a disc image (.iso) with this executable's xbe on it. The xbe must be the one
 // this executable was recompiled from, or a release with the same code; another release's would run its own data
 // under this code.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -8,6 +9,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <SDL3/SDL.h>
+#endif
 
 #include <algorithm>
 #include <cwctype>
@@ -132,13 +136,39 @@ bool FindGame(GameFiles& game) {
     }
 
     if (other_name.empty()) {
+#ifdef _WIN32
         MessageBoxW(nullptr, kGame.missing, kGame.short_title, MB_ICONERROR);
+#else
+        std::string msg = WideToUtf8(kGame.missing);
+        std::string title = WideToUtf8(kGame.short_title);
+        LOGR("Game: %s", msg.c_str());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), msg.c_str(), nullptr);
+#endif
         return false;
     }
+#ifdef _WIN32
     std::wstring text = other_name.filename().wstring() +
                         L" is a different release of the game than this build was made from, and will most likely "
                         L"crash.\n\nStart it anyway?";
     if (MessageBoxW(nullptr, text.c_str(), kGame.short_title, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return false;
+#else
+    std::string text = other_name.filename().string() +
+                       " is a different release of the game than this build was made from, and will most likely "
+                       "crash.\n\nStart it anyway?";
+    std::string title = WideToUtf8(kGame.short_title);
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "No"},
+        {0, 1, "Yes"},
+    };
+    SDL_MessageBoxData mb{};
+    mb.flags = SDL_MESSAGEBOX_WARNING;
+    mb.title = title.c_str();
+    mb.message = text.c_str();
+    mb.numbuttons = 2;
+    mb.buttons = buttons;
+    int pressed = 0;
+    if (!SDL_ShowMessageBox(&mb, &pressed) || pressed != 1) return false;
+#endif
     game = std::move(other);
     kernel::MountDisc(std::move(other_disc));
     return true;

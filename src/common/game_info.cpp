@@ -1,3 +1,4 @@
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -5,6 +6,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <SDL3/SDL.h>
+#include "core/win_compat.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -25,6 +30,7 @@ namespace game {
 
 namespace {
 
+#ifdef _WIN32
 constexpr intptr_t kKeyWasDown = 1 << 30;  // bit 30 of a key message's lparam: a repeat
 constexpr uintptr_t kSysCommandMask = 0xFFF0;  // the low bits of a WM_SYSCOMMAND code are the system's
 constexpr uint32_t kHostApplyDisplay = WM_APP + 1;  // main.cpp's kApplyDisplay
@@ -101,6 +107,70 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
     }
     return false;
 }
+#else
+void ApplyMenuCursor() {
+    static SDL_Cursor* arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    if (app::MenuOpen()) {
+        SDL_SetCursor(arrow);
+        SDL_ShowCursor();
+        return;
+    }
+    if (input::CursorShown()) {
+        SDL_Cursor* c = static_cast<SDL_Cursor*>(app::CursorImage());
+        SDL_SetCursor(c ? c : arrow);
+        SDL_ShowCursor();
+    } else {
+        SDL_HideCursor();
+    }
+}
+
+bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t, intptr_t* result) {
+    if (msg == app::kMsgCreate) {
+        UpdateSplashMonitor();
+        if (!app::HandingOver()) UpdateWindowMonitor(hwnd);
+        return false;
+    }
+    if (msg == app::kMsgApplyDisplay) {
+        UpdateWindowMonitor(hwnd);
+        return false;
+    }
+    if (msg == app::kMsgSetCursor) {
+        ApplyMenuCursor();
+        if (result) *result = 1;
+        return true;
+    }
+    if (msg == app::kMsgSdlEvent && wp) {
+        const auto& ev = *reinterpret_cast<const SDL_Event*>(wp);
+        input::OnSdlEvent(&ev);
+        if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+            int vk = input::ScancodeToVk(int(ev.key.scancode));
+            if (vk && input::PanelKey(vk)) {
+                app::ToggleMenu();
+                if (result) *result = 0;
+                return true;
+            }
+            if (vk && !app::MenuOpen() && input::HudKey(vk)) {
+                g_hud_hidden = !g_hud_hidden;
+                if (result) *result = 0;
+                return true;
+            }
+            if (vk && !app::MenuOpen() && input::TexturesKey(vk)) {
+                app::ToggleTextureReplacement();
+                if (result) *result = 0;
+                return true;
+            }
+            if (vk == VK_ESCAPE && app::MenuOpen() && !app::Capturing()) {
+                app::ToggleMenu();
+                if (result) *result = 0;
+                return true;
+            }
+        } else if (ev.type == SDL_EVENT_WINDOW_MOUSE_ENTER) {
+            ApplyMenuCursor();
+        }
+    }
+    return false;
+}
+#endif
 
 // The SDK reads and sets the controller slot numbered as the port. A player port takes the slot it is set to, so a
 // slot read or set for another port goes past these hooks.

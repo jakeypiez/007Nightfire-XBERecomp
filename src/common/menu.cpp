@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -19,6 +20,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <SDL3/SDL.h>
+#include "core/win_compat.h"
+#endif
 
 #include <imgui.h>
 
@@ -120,8 +125,8 @@ constexpr int kRenderMax = 200;
 constexpr int kRenderStep = 5;
 constexpr int kRenderSlots = (kRenderMax - kRenderMin) / kRenderStep + 1;
 
-constexpr DWORD kMinModeWidth = 640;
-constexpr DWORD kMinModeBits = 32;
+constexpr uint32_t kMinModeWidth = 640;
+constexpr uint32_t kMinModeBits = 32;
 
 constexpr float kValueEms = 12.0f;  // width of the value between the arrows
 constexpr float kButtonEms = 8.0f;
@@ -178,6 +183,7 @@ const std::vector<Mode>& Modes(const std::string& device) {
     auto [it, fresh] = cache.try_emplace(device);
     std::vector<Mode>& list = it->second;
     if (!fresh) return list;
+#ifdef _WIN32
     std::wstring wide(device.begin(), device.end());
     const wchar_t* name = wide.empty() ? nullptr : wide.c_str();
     DEVMODEW dm{};
@@ -188,6 +194,43 @@ const std::vector<Mode>& Modes(const std::string& device) {
         bool known = std::any_of(list.begin(), list.end(), [&](Mode other) { return SameMode(other, mode); });
         if (!known) list.push_back(mode);
     }
+#else
+    SDL_DisplayID id = 0;
+    int dcount = 0;
+    if (SDL_DisplayID* ids = SDL_GetDisplays(&dcount)) {
+        for (int i = 0; i < dcount; i++) {
+            if ("DISPLAY" + std::to_string(i + 1) == device) {
+                id = ids[i];
+                break;
+            }
+        }
+        SDL_free(ids);
+    }
+    if (!id) id = SDL_GetPrimaryDisplay();
+    auto push_unique = [&](Mode mode) {
+        if (mode.width < kMinModeWidth || mode.height == 0) return;
+        bool known = std::any_of(list.begin(), list.end(), [&](Mode other) { return SameMode(other, mode); });
+        if (!known) list.push_back(mode);
+    };
+    int mcount = 0;
+    if (SDL_DisplayMode** modes = id ? SDL_GetFullscreenDisplayModes(id, &mcount) : nullptr) {
+        for (int i = 0; i < mcount; i++) {
+            const SDL_DisplayMode* m = modes[i];
+            float scale = m->pixel_density > 0.0f ? m->pixel_density : 1.0f;
+            push_unique({uint32_t(std::lround(m->w * scale)), uint32_t(std::lround(m->h * scale))});
+        }
+        SDL_free(modes);
+    }
+    if (const SDL_DisplayMode* dm = id ? SDL_GetDesktopDisplayMode(id) : nullptr) {
+        float scale = dm->pixel_density > 0.0f ? dm->pixel_density : 1.0f;
+        push_unique({uint32_t(std::lround(dm->w * scale)), uint32_t(std::lround(dm->h * scale))});
+    }
+    // Common 16:9 / 4:3 windowed modes if not already listed
+    for (Mode common : std::initializer_list<Mode>{{1280, 720}, {1920, 1080}, {2560, 1440}}) {
+        Mode desk = Desktop();
+        if (common.width <= desk.width && common.height <= desk.height) push_unique(common);
+    }
+#endif
     auto smaller = [](Mode a, Mode b) {
         if (a.width != b.width) return a.width < b.width;
         return a.height < b.height;
@@ -330,9 +373,13 @@ const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
 
 // Direct3D 12 and Vulkan only where the GPU has them
 bool RendererSupported(app::Renderer r) {
+#ifdef _WIN32
     if (r == app::Renderer::D3D12) return gpu::D3D12Supported();
     if (r == app::Renderer::Vulkan) return gpu::VulkanSupported();
     return true;
+#else
+    return r == app::Renderer::Vulkan;
+#endif
 }
 
 // a step swaps the renderer at the next frame
@@ -1546,8 +1593,12 @@ bool CapturingPad() { return Capturing() && g_capture.pad; }
 bool BindingHeld() { return Capturing() || g_capture.held; }
 
 void RefreshCursor() {
+#ifdef _WIN32
     void* hwnd = Window();
     if (hwnd) PostMessageW(HWND(hwnd), WM_SETCURSOR, WPARAM(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+#else
+    PostRefreshCursor();
+#endif
 }
 
 void ToggleMenu() {

@@ -79,7 +79,12 @@
 #define FFX_API __declspec(dllexport)
 #endif // #if defined (FFX_GCC)
 
+#ifdef _WIN32
 #define FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 128)
+#else
+// Non-Windows platforms use 4-byte wchar_t, enlarging internal context structs.
+#define FFX_SDK_DEFAULT_CONTEXT_SIZE (1024 * 256)
+#endif
 
 /// Maximum supported number of simultaneously bound SRVs.
 ///

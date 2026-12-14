@@ -5,6 +5,7 @@
 // The menu loader (0x93AF9) makes a widget from its definition, clears its event animation slots, sends it the
 // file's property messages (style, label string, colours), then finishes it. QUIT is made the same way when
 // CODENAMES is finished, with CODENAMES' properties and its own label.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,6 +13,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <cstring>
 #include <string>
@@ -167,7 +169,11 @@ void Quit() {
     if (g_quitting) return;
     g_quitting = true;
     LOGR("quit: closing the window");
+#ifdef _WIN32
     PostMessageW(static_cast<HWND>(app::Window()), WM_CLOSE, 0, 0);
+#else
+    app::RequestClose();
+#endif
 }
 
 }  // namespace

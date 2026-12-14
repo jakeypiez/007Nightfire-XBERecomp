@@ -1,6 +1,7 @@
 #pragma once
 // What the Direct3D 11 and 12 renderers share: formats and sizes, guest state read into draw constants and pipeline
 // keys, target bookkeeping, the passes' constants, HDR10 detection, the perf diagnostic
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -11,6 +12,9 @@
 #include <intrin.h>
 #include <d3dcommon.h>
 #include <dxgi1_6.h>
+#else
+#include "core/win_compat.h"
+#endif
 
 #include <array>
 #include <chrono>
@@ -78,8 +82,13 @@ struct PerfScope {
 // for timers every draw runs: a time stamp counter read costs a fraction of a clock read
 struct TickScope {
     uint64_t& acc;
+#ifdef _WIN32
     uint64_t t = __rdtsc();
     ~TickScope() { acc += __rdtsc() - t; }
+#else
+    uint64_t t = xbe_perf_ticks();
+    ~TickScope() { acc += xbe_perf_ticks() - t; }
+#endif
 };
 
 // Depth is reversed in a 32 bit float buffer: 1 at the near clip, 0 at the far one, where a float keeps its finest
@@ -349,9 +358,11 @@ GuestPoint ReadGuestPoint(uint32_t points, uint32_t i);
 DrawnRect ReadDrawnRect(uint32_t src_rects, uint32_t dst_points, uint32_t i);
 UINT ScaleUnsigned(int32_t v, float sc);
 
+#ifdef _WIN32
 // HDR10 output: the output showing monitor mon, false when no adapter has it; Windows' SDR brightness there in nits
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
+#endif
 
 // colour blind mode 1 to 3 as the frame's colour matrix, by rows
 std::array<float, 9> ColourBlindMatrix(uint32_t mode);

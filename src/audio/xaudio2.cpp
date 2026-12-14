@@ -1,4 +1,5 @@
-// mixer output through XAudio2
+// mixer output through XAudio2 (Windows) or SDL3 AudioStream (macOS / POSIX)
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -8,6 +9,10 @@
 #include <windows.h>
 #include <mmreg.h>
 #include <xaudio2.h>
+#else
+#include <SDL3/SDL.h>
+#include <chrono>
+#endif
 
 #include <atomic>
 #include <future>
@@ -26,18 +31,25 @@ namespace {
 // the console's stereo downmix in the DOLBY image: centre and back pair at -3 dB, no sub
 constexpr float kCentreFold = 0.707f;
 constexpr float kBackFold = 0.707f;
-constexpr DWORD kFront = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY;
-constexpr DWORD kBack = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
-constexpr DWORD kSide = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
-// the speaker of each source channel, in Speaker order
-constexpr DWORD kSourceSpeaker[kChannels] = {SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, SPEAKER_FRONT_CENTER,
-                                             SPEAKER_LOW_FREQUENCY, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT};
 
 std::atomic<bool> g_surround{false};
 std::atomic<bool> g_mono{false};
 std::atomic<uint32_t> g_mode{kOutputAuto};
 std::atomic<bool> g_mode_changed{false};
 std::atomic<bool> g_paused{false};
+
+const char* OutputName() {
+    if (g_mono) return "mono";
+    return g_surround ? "5.1" : "stereo";
+}
+
+#ifdef _WIN32
+constexpr DWORD kFront = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY;
+constexpr DWORD kBack = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+constexpr DWORD kSide = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
+// the speaker of each source channel, in Speaker order
+constexpr DWORD kSourceSpeaker[kChannels] = {SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, SPEAKER_FRONT_CENTER,
+                                             SPEAKER_LOW_FREQUENCY, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT};
 
 struct Output {
     IXAudio2* xa = nullptr;
@@ -131,11 +143,6 @@ DWORD MasterMask(IXAudio2MasteringVoice* master, uint32_t outputs) {
     return mask;
 }
 
-const char* OutputName() {
-    if (g_mono) return "mono";
-    return g_surround ? "5.1" : "stereo";
-}
-
 void ApplyMatrix(Output& out) {
     uint32_t outputs = MasterOutputs(out.master);
     DWORD mask = MasterMask(out.master, outputs);
@@ -200,6 +207,111 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
         n++;  // only a submitted buffer takes a slot, XAudio2 still reads the queued ones
     }
 }
+#else
+struct Output {
+    SDL_AudioStream* stream = nullptr;
+    uint32_t device_channels = 2;
+    uint32_t stream_channels = 2;
+};
+
+void UpdateMode(Output& out) {
+    uint32_t mode = g_mode;
+    bool has_surround = out.device_channels >= 6;
+    if (mode == kOutputAuto) g_surround = has_surround;
+    else g_surround = (mode == kOutputSurround);
+    g_mono = (mode == kOutputMono);
+    LOGR("audio: %s output, %u device channels", OutputName(), out.device_channels);
+}
+
+std::optional<Output> Open() {
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            LOGE("audio: SDL_InitSubSystem(AUDIO) failed: %s", SDL_GetError());
+            return std::nullopt;
+        }
+    }
+    SDL_AudioSpec dev_spec{};
+    int sample_frames = 0;
+    uint32_t dev_ch = 2;
+    if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev_spec, &sample_frames) && dev_spec.channels > 0) {
+        dev_ch = uint32_t(dev_spec.channels);
+    }
+    uint32_t stream_ch = dev_ch >= 6 ? 6 : 2;
+    SDL_AudioSpec spec{};
+    spec.format = SDL_AUDIO_F32;
+    spec.channels = int(stream_ch);
+    spec.freq = int(kRate);
+    SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+    if (!stream) {
+        LOGE("audio: SDL_OpenAudioDeviceStream failed: %s", SDL_GetError());
+        return std::nullopt;
+    }
+    Output out{stream, dev_ch, stream_ch};
+    UpdateMode(out);
+    SDL_ResumeAudioStreamDevice(stream);
+    return out;
+}
+
+void Fold(const float* src, float* dst, uint32_t frames, uint32_t out_ch, bool surround, bool mono) {
+    if (surround && out_ch >= 6) {
+        for (uint32_t i = 0; i < frames; i++) {
+            const float* s = src + i * kChannels;
+            float* d = dst + i * out_ch;
+            for (uint32_t c = 0; c < kChannels; c++) d[c] = s[c];
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < frames; i++) {
+        const float* s = src + i * kChannels;
+        float left = s[0] + kCentreFold * s[2] + kBackFold * s[4];
+        float right = s[1] + kCentreFold * s[2] + kBackFold * s[5];
+        if (mono) {
+            float m = (left + right) * 0.5f;
+            left = right = m;
+        }
+        float* d = dst + i * out_ch;
+        d[0] = left;
+        if (out_ch > 1) d[1] = right;
+        for (uint32_t c = 2; c < out_ch; c++) d[c] = 0.0f;
+    }
+}
+
+void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
+    constexpr uint32_t kFrames = kRate / 100;  // 10 ms
+    constexpr uint32_t kMinQueued = 3;
+    constexpr uint32_t kMaxQueued = 10;
+    const uint32_t chunk_bytes = kFrames * out.stream_channels * sizeof(float);
+    std::vector<float> src(kFrames * kChannels);
+    std::vector<float> dst(kFrames * out.stream_channels);
+    uint32_t depth = kMinQueued;
+    bool stopped = false;
+    for (uint32_t n = 0;;) {
+        if (g_mode_changed.exchange(false)) UpdateMode(out);
+        if (g_paused != stopped) {
+            stopped = !stopped;
+            if (stopped) SDL_PauseAudioStreamDevice(out.stream);
+            else SDL_ResumeAudioStreamDevice(out.stream);
+        }
+        if (stopped) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        int queued = SDL_GetAudioStreamQueued(out.stream);
+        if (n && queued <= 0 && depth < kMaxQueued) {
+            depth++;
+            LOGI("audio: output starved, queueing %u ms", depth * 10);
+        }
+        if (queued >= int(depth * chunk_bytes)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+        render(src.data(), kFrames);
+        Fold(src.data(), dst.data(), kFrames, out.stream_channels, g_surround.load(), g_mono.load());
+        SDL_PutAudioStreamData(out.stream, dst.data(), int(chunk_bytes));
+        n++;
+    }
+}
+#endif
 
 }  // namespace
 
@@ -217,11 +329,13 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
     std::promise<void> opened;
     std::future<void> known = opened.get_future();
     std::thread([render, opened = std::move(opened)]() mutable {
+#ifdef _WIN32
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
         std::optional<Output> out = Open();
         opened.set_value();
         if (!out) {
-            LOGE("audio: XAudio2 unavailable, no sound");
+            LOGE("audio: output unavailable, no sound");
             return;
         }
         Pump(*out, render);

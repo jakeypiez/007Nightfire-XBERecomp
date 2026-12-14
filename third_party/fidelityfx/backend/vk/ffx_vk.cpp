@@ -1122,14 +1122,20 @@ void ConvertUTF16ToUTF8(const wchar_t* inputName, char* outputBuffer, size_t out
 void ConvertUTF8ToUTF16(const char* inputName, wchar_t* outputBuffer, size_t outputLen)
 {
     memset(outputBuffer, 0, outputLen * sizeof(wchar_t));
-    std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> converter;
-    wcscpy_s(outputBuffer, outputLen, converter.from_bytes(inputName).c_str());
+    if (!inputName || !outputLen) return;
+    size_t i = 0;
+    for (; i + 1 < outputLen && inputName[i] != '\0'; i++)
+        outputBuffer[i] = static_cast<wchar_t>(static_cast<unsigned char>(inputName[i]));
+    outputBuffer[i] = L'\0';
 }
 void ConvertUTF16ToUTF8(const wchar_t* inputName, char* outputBuffer, size_t outputLen)
 {
     memset(outputBuffer, 0, outputLen * sizeof(char));
-    std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> converter;
-    strcpy_s(outputBuffer, outputLen, converter.to_bytes(inputName).c_str());
+    if (!inputName || !outputLen) return;
+    size_t i = 0;
+    for (; i + 1 < outputLen && inputName[i] != L'\0'; i++)
+        outputBuffer[i] = (inputName[i] < 128) ? static_cast<char>(inputName[i]) : '?';
+    outputBuffer[i] = '\0';
 }
 #endif  // _WIN32
 

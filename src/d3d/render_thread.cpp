@@ -2,6 +2,7 @@
 // takes at call time (state changes, resource headers, indices, rects) and goes on; vertex, texture and surface memory
 // are read when the draw runs, as the console's GPU reads them after the call returns. The XDK's fences, busy checks
 // and locks wait for that.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,6 +11,12 @@
 #endif
 #include <windows.h>
 #include <smmintrin.h>
+#else
+#include <pthread.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -87,6 +94,7 @@ std::vector<Range> StateRanges() {
 
 // equal bytes, 16 at a time: most of the state is compared on every draw
 bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
+#ifdef _WIN32
     size_t i = 0;
     __m128i diff = _mm_setzero_si128();
     for (; i + 16 <= n; i += 16)
@@ -94,6 +102,16 @@ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
                                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
     if (!_mm_testz_si128(diff, diff)) return false;
     return i == n || !std::memcmp(a + i, b + i, n - i);
+#elif defined(__aarch64__)
+    size_t i = 0;
+    uint8x16_t diff = vdupq_n_u8(0);
+    for (; i + 16 <= n; i += 16)
+        diff = vorrq_u8(diff, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    if (vmaxvq_u32(vreinterpretq_u32_u8(diff)) != 0) return false;
+    return i == n || !std::memcmp(a + i, b + i, n - i);
+#else
+    return std::memcmp(a, b, n) == 0;
+#endif
 }
 
 using Clock = std::chrono::steady_clock;
@@ -284,7 +302,12 @@ private:
 
     // the first renderer in order that starts, skip aside; the settings keep it
     bool StartOther(app::Renderer skip) {
-        for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {
+#ifdef _WIN32
+        const app::Renderer order[] = {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan};
+#else
+        const app::Renderer order[] = {app::Renderer::Vulkan};
+#endif
+        for (app::Renderer r : order) {
             if (r == skip) continue;
             inner_.reset();
             inner_ = CreateRenderer(r);
@@ -494,10 +517,16 @@ private:
     }
 
     void Run() {
+#ifdef _WIN32
         using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
         if (auto set = reinterpret_cast<SetDescription>(
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
+#elif defined(__APPLE__)
+        pthread_setname_np("render");
+#else
+        pthread_setname_np(pthread_self(), "render");
+#endif
         for (;;) {
             Batch* b;
             {
@@ -601,7 +630,11 @@ private:
 }  // namespace
 
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) {
+#ifdef _WIN32
     return std::make_unique<Threaded>(std::move(inner), false, app::Renderer::D3D12);
+#else
+    return std::make_unique<Threaded>(std::move(inner), false, app::Renderer::Vulkan);
+#endif
 }
 
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer renderer) {

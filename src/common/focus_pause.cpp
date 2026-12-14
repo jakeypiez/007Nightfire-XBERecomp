@@ -1,4 +1,5 @@
 // pause on focus loss: the game thread waits while the window is in the background or minimized
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -6,6 +7,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <chrono>
+#include <thread>
+#endif
 
 #include <mutex>
 
@@ -19,7 +24,7 @@ namespace game {
 
 namespace {
 
-constexpr DWORD kPollMs = 20;
+constexpr uint32_t kPollMs = 20;
 
 std::mutex g_clock_lock;
 uint64_t g_paused_ticks = 0;  // spent in focus pauses so far
@@ -27,9 +32,14 @@ uint64_t g_pause_start = 0;   // the count a pause started at, 0 while running
 
 // a hidden window, behind the splash or for a handover, never pauses: it opens from the game thread
 bool Unfocused() {
+#ifdef _WIN32
     HWND hwnd = static_cast<HWND>(app::Window());
     if (!hwnd || !IsWindowVisible(hwnd)) return false;
     return GetForegroundWindow() != hwnd || IsIconic(hwnd);
+#else
+    if (!app::Window() || !app::WindowVisible()) return false;
+    return !app::WindowFocused();
+#endif
 }
 
 void HoldClock(bool held) {
@@ -50,7 +60,13 @@ void WaitWhileUnfocused() {
     LOGR("focus lost: paused");
     HoldClock(true);
     audio::SetPaused(true);
-    while (Opt().pause_on_focus_loss && Unfocused()) Sleep(kPollMs);
+    while (Opt().pause_on_focus_loss && Unfocused()) {
+#ifdef _WIN32
+        Sleep(kPollMs);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollMs));
+#endif
+    }
     audio::SetPaused(false);
     HoldClock(false);
     LOGR("focus back: resumed");

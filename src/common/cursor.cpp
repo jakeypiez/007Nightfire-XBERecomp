@@ -1,6 +1,7 @@
 // The game menus' cursor: cursor.png or cursor.dds beside the exe, untinted, its top-left pixel on the pointer. Its
 // visible part is sized, not the image, so padding and resolution don't matter: the longer side is 17 units of the 480
 // line page. Without a file the system arrow stays.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,9 +11,17 @@
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#else
+#include <SDL3/SDL.h>
+#ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include "app/app.h"
@@ -20,7 +29,9 @@
 #include "common/menu.h"
 #include "core/log.h"
 
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#endif
 
 namespace app {
 
@@ -29,7 +40,9 @@ namespace {
 constexpr float kPageHeight = 480.0f;
 constexpr float kVisibleSize = 17.0f;
 constexpr uint32_t kVisibleAlpha = 32;  // a fainter pixel is edge fringe, not part of the shape
-constexpr UINT kPixelBytes = 4;  // BGRA
+constexpr uint32_t kPixelBytes = 4;     // BGRA
+
+#ifdef _WIN32
 constexpr const wchar_t* kFiles[] = {L"cursor.png", L"cursor.dds"};
 
 ComPtr<IWICImagingFactory> g_wic;
@@ -149,10 +162,123 @@ HCURSOR Build(int frame_height) {
     if (mask) DeleteObject(mask);
     return cursor;
 }
+#else
+constexpr const char* kFiles[] = {"cursor.png", "cursor.dds"};
+
+std::vector<uint32_t> g_pixels;  // premultiplied BGRA
+uint32_t g_img_w = 0, g_img_h = 0;
+uint32_t g_extent = 0;
+bool g_read = false;
+SDL_Cursor* g_cursor = nullptr;
+SDL_Cursor* g_previous = nullptr;
+int g_height = 0;
+
+struct VisibleBox {
+    uint32_t x0, y0, x1, y1;
+};
+
+VisibleBox MeasureVisible(uint32_t w, uint32_t h) {
+    VisibleBox box{w, h, 0, 0};
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            if ((g_pixels[size_t(y) * w + x] >> 24) < kVisibleAlpha) continue;
+            box.x0 = std::min(box.x0, x);
+            box.x1 = std::max(box.x1, x + 1);
+            box.y0 = std::min(box.y0, y);
+            box.y1 = std::max(box.y1, y + 1);
+        }
+    }
+    return box;
+}
+
+void ReadCursorFile() {
+    g_read = true;
+#ifdef __APPLE__
+    for (const char* name : kFiles) {
+        auto path = ExeDir() / name;
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) continue;
+        std::string p = path.string();
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, reinterpret_cast<const UInt8*>(p.data()),
+                                                               CFIndex(p.size()), false);
+        if (!url) continue;
+        CGImageSourceRef src = CGImageSourceCreateWithURL(url, nullptr);
+        CFRelease(url);
+        if (!src) continue;
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CFRelease(src);
+        if (!img) continue;
+        uint32_t w = uint32_t(CGImageGetWidth(img));
+        uint32_t h = uint32_t(CGImageGetHeight(img));
+        if (!w || !h) {
+            CGImageRelease(img);
+            continue;
+        }
+        g_pixels.assign(size_t(w) * h, 0);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(g_pixels.data(), w, h, 8, w * kPixelBytes, cs,
+                                                 uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(kCGBitmapByteOrder32Little));
+        CGColorSpaceRelease(cs);
+        if (ctx) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+            CGContextRelease(ctx);
+        } else {
+            g_pixels.clear();
+        }
+        CGImageRelease(img);
+        if (g_pixels.empty()) continue;
+        g_img_w = w;
+        g_img_h = h;
+        VisibleBox v = MeasureVisible(w, h);
+        g_extent = v.x1 > v.x0 ? std::max(v.x1 - v.x0, v.y1 - v.y0) : std::max(w, h);
+        LOGR("cursor: %s, %ux%u, visible %u..%u x %u..%u", p.c_str(), w, h, v.x0, v.x1, v.y0, v.y1);
+        return;
+    }
+#endif
+}
+
+SDL_Cursor* Build(int frame_height) {
+    if (g_pixels.empty() || !g_img_w || !g_img_h || !g_extent) return nullptr;
+    float scale = frame_height * kVisibleSize / kPageHeight / float(g_extent);
+    uint32_t cw = std::clamp<uint32_t>(uint32_t(std::lround(g_img_w * scale)), 1u, 256u);
+    uint32_t ch = std::clamp<uint32_t>(uint32_t(std::lround(g_img_h * scale)), 1u, 256u);
+    std::vector<uint32_t> scaled(size_t(cw) * ch, 0);
+#ifdef __APPLE__
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef src_ctx = CGBitmapContextCreate(g_pixels.data(), g_img_w, g_img_h, 8, g_img_w * 4, cs,
+                                                 uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(kCGBitmapByteOrder32Little));
+    CGImageRef src_img = src_ctx ? CGBitmapContextCreateImage(src_ctx) : nullptr;
+    CGContextRef dst_ctx = CGBitmapContextCreate(scaled.data(), cw, ch, 8, cw * 4, cs,
+                                                 uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(kCGBitmapByteOrder32Little));
+    if (dst_ctx && src_img) {
+        CGContextSetInterpolationQuality(dst_ctx, kCGInterpolationHigh);
+        CGContextDrawImage(dst_ctx, CGRectMake(0, 0, cw, ch), src_img);
+    }
+    if (dst_ctx) CGContextRelease(dst_ctx);
+    if (src_img) CGImageRelease(src_img);
+    if (src_ctx) CGContextRelease(src_ctx);
+    CGColorSpaceRelease(cs);
+#endif
+    // Unpremultiply BGRA for SDL_CreateColorCursor
+    for (uint32_t& p : scaled) {
+        uint32_t a = p >> 24;
+        if (!a || a == 255) continue;
+        uint32_t c = 0;
+        for (int s = 0; s < 24; s += 8) c |= std::min(255u, ((p >> s & 0xFF) * 255 + a / 2) / a) << s;
+        p = (a << 24) | c;
+    }
+    SDL_Surface* surf = SDL_CreateSurfaceFrom(int(cw), int(ch), SDL_PIXELFORMAT_BGRA32, scaled.data(), int(cw * 4));
+    if (!surf) return nullptr;
+    SDL_Cursor* cur = SDL_CreateColorCursor(surf, 0, 0);
+    SDL_DestroySurface(surf);
+    return cur;
+}
+#endif
 
 }  // namespace
 
 void* CursorImage() {
+#ifdef _WIN32
     static HCURSOR arrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW
     if (!g_read) ReadCursorFile();
     RECT r;
@@ -172,6 +298,25 @@ void* CursorImage() {
         g_height = frame_height;
     }
     return g_cursor;
+#else
+    static SDL_Cursor* arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    if (!g_read) ReadCursorFile();
+    int lw = 0, lh = 0;
+    GetClientLogicalSize(lw, lh);
+    if (g_pixels.empty() || lw <= 0 || lh <= 0) return arrow;
+    float aspect = game::OutputAspect();
+    int frame_height = int(std::min(float(lh), lw / aspect));
+    if (frame_height <= 0) return arrow;
+    if (frame_height != g_height || !g_cursor) {
+        SDL_Cursor* cursor = Build(frame_height);
+        if (!cursor) return arrow;
+        if (g_previous) SDL_DestroyCursor(g_previous);
+        g_previous = g_cursor;
+        g_cursor = cursor;
+        g_height = frame_height;
+    }
+    return g_cursor;
+#endif
 }
 
 }  // namespace app

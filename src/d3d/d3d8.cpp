@@ -1,5 +1,6 @@
 // Direct3D 8 (XDK 4831 and 5849) entry points the title calls, implemented on the host renderer.
 // Resource creation, locking and the XG helpers stay recompiled: they only manage memory.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -7,6 +8,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <SDL3/SDL.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -293,6 +297,7 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
         if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend), renderer);
         if (!g_backend->Init(w, h)) {
             LOGE("d3d: renderer init failed");
+#ifdef _WIN32
             wchar_t text[160];
             swprintf(text, std::size(text),
                      L"%hs could not be started. Make sure your graphics card supports it and its driver is up to "
@@ -300,6 +305,13 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
                      app::RendererName(renderer));
             // no owner window: this runs on the title's thread and the window may already be fullscreen over the box
             MessageBoxW(nullptr, text, app::kGame.short_title, MB_ICONERROR | MB_TOPMOST);
+#else
+            char text[256];
+            std::snprintf(text, sizeof(text),
+                          "%s could not be started. Make sure MoltenVK / Vulkan is available on this Mac.",
+                          app::RendererName(renderer));
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, app::WideToUtf8(app::kGame.short_title).c_str(), text, nullptr);
+#endif
             kernel::Shutdown(1);
         }
     }

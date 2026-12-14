@@ -1,5 +1,6 @@
 // FSR's compute shaders, compiled from AMD's HLSL in FSR\shaders beside the exe the first time a context wants
 // one, as AMD's own build compiles them; the DXIL, or on Vulkan the SPIR-V, is kept in shadercache\fsr.bin
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,6 +13,12 @@
 #include <d3d12shader.h>
 #include <dxcapi.h>
 #include <wrl/client.h>
+#else
+#include <cstdlib>
+#include <dlfcn.h>
+#include <dxc/WinAdapter.h>
+#include <dxc/dxcapi.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -26,10 +33,12 @@
 #include <vector>
 
 // each effect's blob header before its private one, which leans on it
+#ifdef _WIN32
 #include "framegeneration/fsr3/internal/ffx_frameinterpolation_shaderblobs.h"
 #include "framegeneration/fsr3/internal/ffx_frameinterpolation_private.h"
 #include "framegeneration/fsr3/internal/ffx_opticalflow_shaderblobs.h"
 #include "framegeneration/fsr3/internal/ffx_opticalflow_private.h"
+#endif
 #include "upscalers/fsr3/internal/ffx_fsr3upscaler_shaderblobs.h"
 #include "upscalers/fsr3/internal/ffx_fsr3upscaler_private.h"
 
@@ -40,7 +49,12 @@
 
 namespace {
 
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#else
+template <typename T>
+using ComPtr = CComPtr<T>;
+#endif
 
 // a shader file and how to compile it
 struct Pass {
@@ -148,9 +162,40 @@ void Save(uint64_t key, const std::vector<uint8_t>& code) {
 }
 
 DxcCreateInstanceProc Dxc() {
-    static DxcCreateInstanceProc create = [] {
+    static DxcCreateInstanceProc create = []() -> DxcCreateInstanceProc {
+#ifdef _WIN32
         HMODULE m = LoadLibraryW(L"dxcompiler.dll");
         return m ? reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(m, "DxcCreateInstance")) : nullptr;
+#else
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::vector<std::string> candidates = {
+            (app::ExeDir() / "libdxcompiler.dylib").string(),
+            (app::ExeDir().parent_path() / "lib" / "libdxcompiler.dylib").string(),
+            (app::ExeDir() / ".local" / "dxc" / "lib" / "libdxcompiler.dylib").string(),
+        };
+        if (const char* sdk = std::getenv("VULKAN_SDK"))
+            candidates.push_back((fs::path(sdk) / "lib" / "libdxcompiler.dylib").string());
+        if (const char* home = std::getenv("HOME")) {
+            fs::path vksdk = fs::path(home) / "VulkanSDK";
+            if (fs::is_directory(vksdk, ec)) {
+                for (auto& e : fs::directory_iterator(vksdk, ec)) {
+                    fs::path lib = e.path() / "macOS" / "lib" / "libdxcompiler.dylib";
+                    if (fs::exists(lib, ec)) candidates.push_back(lib.string());
+                }
+            }
+        }
+        candidates.push_back("/opt/homebrew/lib/libdxcompiler.dylib");
+        candidates.push_back("/usr/local/lib/libdxcompiler.dylib");
+        candidates.push_back("libdxcompiler.dylib");
+        for (const std::string& p : candidates) {
+            if (void* m = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL)) {
+                if (void* proc = dlsym(m, "DxcCreateInstance"))
+                    return reinterpret_cast<DxcCreateInstanceProc>(proc);
+            }
+        }
+        return nullptr;
+#endif
     }();
     return create;
 }
@@ -158,7 +203,11 @@ DxcCreateInstanceProc Dxc() {
 IDxcUtils* Utils() {
     static ComPtr<IDxcUtils> utils;
     if (!utils && Dxc()) Dxc()(CLSID_DxcUtils, IID_PPV_ARGS(&utils));
+#ifdef _WIN32
     return utils.Get();
+#else
+    return utils.p;
+#endif
 }
 
 // AMD's command line for the pass
@@ -208,7 +257,11 @@ bool Compile(const Pass& p, const std::vector<std::wstring>& args, std::vector<u
     for (const std::wstring& a : args) argv.push_back(a.c_str());
     DxcBuffer src{source->GetBufferPointer(), source->GetBufferSize(), DXC_CP_ACP};
     ComPtr<IDxcResult> result;
+#ifdef _WIN32
     compiler->Compile(&src, argv.data(), UINT32(argv.size()), includes.Get(), IID_PPV_ARGS(&result));
+#else
+    compiler->Compile(&src, argv.data(), UINT32(argv.size()), includes.p, IID_PPV_ARGS(&result));
+#endif
     HRESULT status = E_FAIL;
     if (result) result->GetStatus(&status);
     if (FAILED(status)) {
@@ -224,6 +277,7 @@ bool Compile(const Pass& p, const std::vector<std::wstring>& args, std::vector<u
     return true;
 }
 
+#ifdef _WIN32
 Bindings* BindingsFor(Blob& b, D3D_SHADER_INPUT_TYPE type) {
     switch (type) {
         case D3D_SIT_CBUFFER: return &b.cbvs;
@@ -255,6 +309,9 @@ bool ListDxilBindings(Blob& b) {
     }
     return true;
 }
+#else
+bool ListDxilBindings(Blob&) { return false; }
+#endif
 
 // SPIR-V's instructions and words the bindings are read from
 constexpr uint32_t kSpirvMagic = 0x07230203;
@@ -499,6 +556,7 @@ bool UpscalerHalf(FfxFsr3UpscalerPass pass) {
     }
 }
 
+#ifdef _WIN32
 // frame generation
 constexpr const wchar_t* kGenerationGpu = L"framegeneration/fsr3/include/gpu";
 
@@ -540,6 +598,7 @@ const wchar_t* OpticalFlowFile(FfxOpticalflowPass pass) {
         default: return nullptr;
     }
 }
+#endif
 
 std::wstring ShaderPath(const wchar_t* effect, const wchar_t* file) {
     return std::wstring(effect) + L"/internal/shaders/" + file;
@@ -581,6 +640,7 @@ FfxErrorCode fsr3UpscalerIsWave64(uint32_t permutationOptions, bool& isWave64) {
     return FFX_OK;
 }
 
+#ifdef _WIN32
 FfxErrorCode frameInterpolationGetPermutationBlobByIndex(FfxFrameInterpolationPass passId,
                                                          uint32_t permutationOptions, FfxShaderBlob* outBlob) {
     const wchar_t* file = InterpolationFile(passId);
@@ -629,3 +689,4 @@ FfxErrorCode opticalflowIsWave64(uint32_t permutationOptions, bool& isWave64) {
     isWave64 = permutationOptions & OPTICALFLOW_SHADER_PERMUTATION_FORCE_WAVE64;
     return FFX_OK;
 }
+#endif

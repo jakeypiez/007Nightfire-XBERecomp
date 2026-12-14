@@ -3,9 +3,14 @@
 #include <optional>
 #include <span>
 
+#ifndef _WIN32
+#include "ffx_posix_compat.h"
+#endif
 #include "api/internal/ffx_provider.h"
+#ifdef _WIN32
 #include "framegeneration/fsr3/include/ffx_provider_fsr3framegeneration.h"
 #include "framegeneration/fsr3/include/ffx_provider_fsr3framegenerationswapchain.h"
+#endif
 #include "upscalers/fsr3/include/ffx_provider_fsr3upscale.h"
 
 #include "gpu/fsr/vulkan.h"
@@ -15,9 +20,11 @@ namespace {
 std::span<ffxProvider* const> Providers() {
     static ffxProvider* const list[] = {
         &ffxProvider_FSR3Upscale::GetInstance(),
+#ifdef _WIN32
         &ffxProvider_Fsr3FrameGeneration::GetInstance(),
         &ffxProvider_Fsr3FrameGenerationSwapChain::GetInstance(),
         fsr::vulkan::SwapChainProvider(),
+#endif
     };
     return list;
 }

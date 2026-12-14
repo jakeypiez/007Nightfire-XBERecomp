@@ -1,7 +1,9 @@
 #include "gpu/fsr/vulkan.h"
 
 #include <api/include/vk/ffx_api_vk.h>
+#ifdef _WIN32
 #include <framegeneration/include/vk/ffx_api_framegeneration_vk.h>
+#endif
 
 #include "core/log.h"
 
@@ -40,6 +42,7 @@ FfxApiResource Resource(const Image& i, uint32_t state, bool uav) {
 uint32_t SurfaceFormat(uint32_t vk_format) { return ffxApiGetSurfaceFormatVK(VkFormat(vk_format)); }
 
 bool CreateSwapChain(ffxContext& ctx, const VkSwapchainCreateInfoKHR& info, VulkanSwapChain& sc, VkSwapchainKHR& out) {
+#ifdef _WIN32
     ffxCreateContextDescFrameGenerationSwapChainVersionVK version{};
     version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK;
     version.version = FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION;
@@ -70,6 +73,13 @@ bool CreateSwapChain(ffxContext& ctx, const VkSwapchainCreateInfoKHR& info, Vulk
     sc.acquire_image = q.pOutAcquireNextImageKHR;
     sc.present_image = q.pOutQueuePresentKHR;
     return true;
+#else
+    (void)ctx;
+    (void)info;
+    (void)sc;
+    out = VK_NULL_HANDLE;
+    return false;
+#endif
 }
 
 }  // namespace fsr::vulkan

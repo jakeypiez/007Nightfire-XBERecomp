@@ -22,7 +22,13 @@
 
 #include <imgui.h>
 #include <backends/imgui_impl_vulkan.h>
+#ifdef _WIN32
 #include <backends/imgui_impl_win32.h>
+#else
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <backends/imgui_impl_sdl3.h>
+#endif
 
 #include "app/app.h"
 #include "common/aspect.h"
@@ -207,7 +213,7 @@ uint32_t FormatBytes(DXGI_FORMAT f) {
 VkRect2D Rect(const RECT& r) {
     uint32_t w = uint32_t(std::max<LONG>(r.right - r.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(r.bottom - r.top, 0));
-    return {{r.left, r.top}, {w, h}};
+    return {{int32_t(r.left), int32_t(r.top)}, {w, h}};
 }
 
 bool HasExtension(const std::vector<VkExtensionProperties>& list, const char* name) {
@@ -604,7 +610,7 @@ private:
 
     // Init, in order, each callee right after its caller
     bool CreateInstance();
-    bool CreateSurface(HWND hwnd);
+    bool CreateSurface(void* window);
     bool PickDevice();
     bool CreateDevice();
     void AskFsrFeatures(CoreFeatures& want);
@@ -843,6 +849,7 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     Memory memory_;
     // optional features the device has
+    bool geometry_shader_ = false;
     bool aniso_ = false;
     bool wireframe_ = false;
     bool robust_ = false;
@@ -884,9 +891,13 @@ private:
     VkDescriptorPool ui_pool_ = VK_NULL_HANDLE;
     bool ui_ready_ = false;
 
-    // HDR10 output: the window's display, whether Windows has HDR on for it, and what the swap chain shows
+    // HDR10 output: the window's display, whether OS has HDR on for it, and what the swap chain shows
+#ifdef _WIN32
     ComPtr<IDXGIFactory4> factory_;
     HMONITOR hdr_mon_ = nullptr;
+#else
+    void* hdr_mon_ = nullptr;
+#endif
     bool hdr_display_ = false;
     bool hdr_want_ = false;  // asked for: the display has Windows HDR on
     bool hdr_out_ = false;   // the swap chain is HDR10
@@ -1004,21 +1015,28 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     g_shader_hooks = &ReversedShadowHooks();
     guest_w_ = width;
     guest_h_ = height;
-    HWND hwnd = static_cast<HWND>(app::Window());
+    void* window = app::Window();
     fsr::Load();
     if (!LoadVulkan()) {
-        LOGE("vulkan: vulkan-1.dll not found");
+        LOGE("vulkan: Vulkan loader not found");
         return false;
     }
-    if (!CreateInstance() || !CreateSurface(hwnd) || !PickDevice() || !CreateDevice()) return false;
+    if (!CreateInstance() || !CreateSurface(window) || !PickDevice() || !CreateDevice()) return false;
     memory_.Init(physical_, device_);
     if (fsr_ready_) fsr::SetDevice(device_, physical_, reinterpret_cast<void*>(vkGetDeviceProcAddr));
     if (!CreateLayouts() || !CreateFrames()) return false;
     // a minimized window gets its swap chain once it is back
+#ifdef _WIN32
     RECT rc;
-    GetClientRect(hwnd, &rc);
+    GetClientRect(static_cast<HWND>(window), &rc);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 1));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 1));
+#else
+    int pw = 0, ph = 0;
+    app::GetClientPixelSize(pw, ph);
+    uint32_t w = uint32_t(std::max(pw, 1));
+    uint32_t h = uint32_t(std::max(ph, 1));
+#endif
     DetectHdr();
     hdr_want_ = hdr_display_;
     if (!CreateSwapChain(w, h, app::Get().vsync, hdr_want_) && !minimized_) return false;
@@ -1099,7 +1117,18 @@ bool VulkanBackend::CreateInstance() {
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = app::kGame.log;
     ai.apiVersion = VK_API_VERSION_1_3;
-    std::vector<const char*> extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    std::vector<const char*> extensions;
+#ifdef _WIN32
+    extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+#else
+    uint32_t sdl_count = 0;
+    const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&sdl_count);
+    for (uint32_t i = 0; i < sdl_count; i++) extensions.push_back(sdl_exts[i]);
+    if (std::none_of(extensions.begin(), extensions.end(),
+                     [](const char* e) { return std::strcmp(e, VK_KHR_SURFACE_EXTENSION_NAME) == 0; })) {
+        extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    }
+#endif
     uint32_t n = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> available(n);
@@ -1107,6 +1136,14 @@ bool VulkanBackend::CreateInstance() {
     colorspace_ext_ = HasExtension(available, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     if (colorspace_ext_) extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    if (HasExtension(available, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+        if (std::none_of(extensions.begin(), extensions.end(), [](const char* e) {
+                return std::strcmp(e, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
+            })) {
+            extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        }
+        ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
     ci.pApplicationInfo = &ai;
     ci.enabledExtensionCount = uint32_t(extensions.size());
     ci.ppEnabledExtensionNames = extensions.data();
@@ -1119,16 +1156,37 @@ bool VulkanBackend::CreateInstance() {
     return true;
 }
 
-bool VulkanBackend::CreateSurface(HWND hwnd) {
+bool VulkanBackend::CreateSurface(void* window) {
+#ifdef _WIN32
     VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     si.hinstance = GetModuleHandleW(nullptr);
-    si.hwnd = hwnd;
+    si.hwnd = static_cast<HWND>(window);
     if (vkCreateWin32SurfaceKHR(instance_, &si, nullptr, &surface_) != VK_SUCCESS) {
         surface_ = VK_NULL_HANDLE;
         LOGE("vulkan: no surface for the window");
         return false;
     }
     return true;
+#else
+    struct SurfaceArgs {
+        SDL_Window* win;
+        VkInstance inst;
+        VkSurfaceKHR* out;
+        bool ok;
+    } sa{static_cast<SDL_Window*>(window), instance_, &surface_, false};
+    SDL_RunOnMainThread(
+        [](void* ud) {
+            auto* a = static_cast<SurfaceArgs*>(ud);
+            a->ok = SDL_Vulkan_CreateSurface(a->win, a->inst, nullptr, a->out);
+        },
+        &sa, true);
+    if (!sa.ok) {
+        surface_ = VK_NULL_HANDLE;
+        LOGE("vulkan: SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
+        return false;
+    }
+    return true;
+#endif
 }
 
 // a graphics queue family that presents to the surface, -1 without one
@@ -1165,7 +1223,7 @@ bool Usable(VkPhysicalDevice pd, const VkPhysicalDeviceProperties& p) {
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
     vkGetPhysicalDeviceFeatures2(pd, &f);
-    return f.features.textureCompressionBC && f.features.geometryShader && f.features.independentBlend &&
+    return f.features.textureCompressionBC && f.features.independentBlend &&
            f12.timelineSemaphore && f13.dynamicRendering && f13.synchronization2;
 }
 
@@ -1230,12 +1288,14 @@ bool VulkanBackend::CreateDevice() {
         vkGetPhysicalDeviceProperties2(physical_, &p2);
         custom_borders_max_ = bp.maxCustomBorderColorSamplers;
     }
+    geometry_shader_ = has.features.geometryShader;
     aniso_ = has.features.samplerAnisotropy;
     wireframe_ = has.features.fillModeNonSolid;
     robust_ = has.features.robustBufferAccess;
     precise_ = has.features.occlusionQueryPrecise;
 
     std::vector<const char*> names = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    if (HasExtension(ext, "VK_KHR_portability_subset")) names.push_back("VK_KHR_portability_subset");
     if (custom_border_) names.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     VkPhysicalDeviceCustomBorderColorFeaturesEXT want_border{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
@@ -1246,7 +1306,7 @@ bool VulkanBackend::CreateDevice() {
     if (custom_border_) want.f13.pNext = &want_border;
     VkPhysicalDeviceFeatures& f = want.f.features;
     f.textureCompressionBC = VK_TRUE;
-    f.geometryShader = VK_TRUE;
+    f.geometryShader = geometry_shader_;
     f.independentBlend = VK_TRUE;
     f.samplerAnisotropy = aniso_;
     f.fillModeNonSolid = wireframe_;
@@ -1276,8 +1336,8 @@ bool VulkanBackend::CreateDevice() {
     }
     device_ready_ = true;
     vkGetDeviceQueue(device_, family_, 0, &queue_);
-    LOGR("Vulkan features: anisotropy %d, wireframe %d, robust buffers %d, border colours %d, depth filter %d, "
-         "precise queries %d, FSR %d", aniso_, wireframe_, robust_, custom_border_, depth_linear_, precise_, fsr_ready_);
+    LOGR("Vulkan features: geometry %d, anisotropy %d, wireframe %d, robust buffers %d, border colours %d, depth filter %d, "
+         "precise queries %d, FSR %d", geometry_shader_, aniso_, wireframe_, robust_, custom_border_, depth_linear_, precise_, fsr_ready_);
     return true;
 }
 
@@ -2255,6 +2315,38 @@ bool VulkanBackend::BindTargets(const State& s) {
     return true;
 }
 
+// On GPUs without geometry shaders (Metal/MoltenVK), expand points/point-sprites directly in the vertex shader
+// using instanced 4-vertex triangle strips (1 instance per point, SV_VertexID 0..3 for the 4 quad corners).
+std::string InsertPointExpand(std::string s, bool sprite) {
+    size_t entry = s.find("VOut main(");
+    if (entry != std::string::npos) {
+        size_t close = s.find(')', entry);
+        if (close != std::string::npos) {
+            bool empty = (close == entry + 10);
+            s.insert(close, empty ? "uint xbe_vid : SV_VertexID" : ", uint xbe_vid : SV_VertexID");
+        }
+    }
+    const char* expand = sprite ? R"(    {
+        float2 half_size = o.tc3.x * o.pos.w / surf.xy;
+        float2 corner = float2(xbe_vid & 1, xbe_vid >> 1);
+        o.pos.x += (corner.x * 2 - 1) * half_size.x;
+        o.pos.y -= (corner.y * 2 - 1) * half_size.y;
+        o.tc0 = float4(corner, 0, 1);
+        o.tc3 = o.tc0;
+    }
+)"
+                                : R"(    {
+        float2 half_pixel = o.pos.w / surf.xy;
+        float2 back = (0.5 - 1e-3) * 2 * half_pixel / surf.w;
+        o.pos.x += (xbe_vid & 1) ? half_pixel.x : -half_pixel.x - back.x;
+        o.pos.y += (xbe_vid & 2) ? -half_pixel.y : half_pixel.y + back.y;
+    }
+)";
+    size_t ret = s.rfind("    return o;");
+    if (ret != std::string::npos) s.insert(ret, expand);
+    return s;
+}
+
 // sets sh.vh and sh.vs_code, compiling the shader on a cache miss
 void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh) {
     auto vit = shader_src_.find(sh.vkey);
@@ -2264,7 +2356,9 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
         return;
     }
     std::string src = InsertReversedClip(VertexHlsl(s, a, sh));
-    sh.vs_code = Compile(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_6_0", sh.vh);
+    if (sh.quad) src = QuadHlsl(std::move(src));
+    if (!geometry_shader_ && a.topology == Topology::Points) src = InsertPointExpand(std::move(src), sh.sprite);
+    sh.vs_code = Compile(src, "main", "vs_6_0", sh.vh);
     shader_src_[sh.vkey] = sh.vh;
 }
 
@@ -2561,10 +2655,11 @@ VkPipelineColorBlendAttachmentState DrawnMotionBlend(uint32_t has_rt) {
 
 VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps) {
     bool points = k.topo == uint32_t(Topology::Points);
+    bool instanced_points = points && !geometry_shader_;
     VkShaderModule vm = EnsureModule(k.vs, vs);
     VkShaderModule pm = EnsureModule(k.ps, ps);
-    VkShaderModule gm = points ? EnsurePointShader(k.sprite != 0) : VK_NULL_HANDLE;
-    if (!vm || !pm || (points && !gm)) return VK_NULL_HANDLE;
+    VkShaderModule gm = (points && geometry_shader_) ? EnsurePointShader(k.sprite != 0) : VK_NULL_HANDLE;
+    if (!vm || !pm || (points && geometry_shader_ && !gm)) return VK_NULL_HANDLE;
     // ATTR0 to ATTR15 in register order, as the vertex shaders declare their inputs
     VkVertexInputAttributeDescription attrs[16];
     VkVertexInputBindingDescription binds[16];
@@ -2578,7 +2673,8 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
         na++;
         nb = std::max(nb, buffer + 1);
     }
-    for (uint32_t b = 0; b < nb; b++) binds[b] = {b, 0, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputRate rate = instanced_points ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+    for (uint32_t b = 0; b < nb; b++) binds[b] = {b, 0, rate};
     VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     input.vertexBindingDescriptionCount = nb;
     input.pVertexBindingDescriptions = binds;
@@ -2616,7 +2712,8 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
     const VkPipelineColorBlendAttachmentState blends[2] = {blend, DrawnMotionBlend(k.has_rt)};
 
     uint32_t dynamic = nb ? uint32_t(std::size(kDrawDynamic)) : kDrawDynamicNoVertices;
-    PipelineParts parts{.vs = vm, .gs = gm, .ps = pm, .input = &input, .topology = TopologyClass(k.topo),
+    VkPrimitiveTopology topo = instanced_points ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : TopologyClass(k.topo);
+    PipelineParts parts{.vs = vm, .gs = gm, .ps = pm, .input = &input, .topology = topo,
                         .raster = &rs, .samples = k.samples, .depth = &ds, .blend = k.has_rt ? blends : nullptr,
                         .color = k.has_rt ? Vk(DXGI_FORMAT(k.rtfmt)) : VK_FORMAT_UNDEFINED,
                         .depth_format = k.has_ds ? kDepthVk : VK_FORMAT_UNDEFINED,
@@ -2815,6 +2912,45 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
     VkBuffer bufs[16];
     VkDeviceSize offsets[16];
     VkDeviceSize strides[16];
+    if (!geometry_shader_ && a.topology == Topology::Points) {
+        if (!a.index_count) {
+            for (uint32_t i = 0; i < a.buffer_count; i++) {
+                const VertexBuffer& b = a.buffers[i];
+                Alloc vb = Upload(b.bytes, 16);
+                if (!vb.cpu) return;
+                std::memcpy(vb.cpu, b.src, b.bytes);
+                bufs[i] = vb.buffer;
+                offsets[i] = vb.offset;
+                strides[i] = b.stride;
+            }
+            if (a.buffer_count) vkCmdBindVertexBuffers2(Cmd(), 0, a.buffer_count, bufs, offsets, nullptr, strides);
+            vkCmdSetPrimitiveTopology(Cmd(), VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+            vkCmdDraw(Cmd(), 4, a.draw_count, 0, 0);
+            return;
+        }
+        // Gather indexed point vertices into dense per-stream instance buffers
+        for (uint32_t i = 0; i < a.buffer_count; i++) {
+            const VertexBuffer& b = a.buffers[i];
+            size_t total = size_t(a.index_count) * b.stride;
+            Alloc vb = Upload(total, 16);
+            if (!vb.cpu) return;
+            for (uint32_t k = 0; k < a.index_count; k++) {
+                uint32_t idx = a.index16 ? reinterpret_cast<const uint16_t*>(a.index_src)[k]
+                                         : reinterpret_cast<const uint32_t*>(a.index_src)[k];
+                int64_t v = int64_t(idx) + a.base_vertex;
+                size_t off = v >= 0 ? size_t(v) * b.stride : 0;
+                if (off + b.stride <= b.bytes) std::memcpy(vb.cpu + size_t(k) * b.stride, b.src + off, b.stride);
+                else std::memset(vb.cpu + size_t(k) * b.stride, 0, b.stride);
+            }
+            bufs[i] = vb.buffer;
+            offsets[i] = vb.offset;
+            strides[i] = b.stride;
+        }
+        if (a.buffer_count) vkCmdBindVertexBuffers2(Cmd(), 0, a.buffer_count, bufs, offsets, nullptr, strides);
+        vkCmdSetPrimitiveTopology(Cmd(), VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+        vkCmdDraw(Cmd(), 4, a.index_count, 0, 0);
+        return;
+    }
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         Alloc vb = Upload(b.bytes, 16);
@@ -2864,6 +3000,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (bound_output_) sh.output = draw_output_;
     if (sh.output == SceneOutput::Motion) sh.last = taa_frame_.Match(s, range);
     sh.vkey = VertexKey(s, a, sh);
+    if (!geometry_shader_ && a.topology == Topology::Points) {
+        sh.vkey ^= sh.sprite ? 0x50545350A5A5A5A5ull : 0x505451555A5A5A5Aull;
+    }
     EnsureVertexShader(s, a, sh);
 
     // stage textures, then the pixel shader made for them
@@ -3276,6 +3415,7 @@ void VulkanBackend::FinishCapture(const Surface& front) {
 
 // a factory made before Windows HDR was switched no longer tells
 void VulkanBackend::DetectHdr() {
+#ifdef _WIN32
     HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
     if (factory_ && mon == hdr_mon_ && factory_->IsCurrent()) return;
     hdr_mon_ = mon;
@@ -3288,6 +3428,15 @@ void VulkanBackend::DetectHdr() {
     hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     peak_nits_ = found && desc.MaxLuminance > 0 ? desc.MaxLuminance : kDefaultPeakNits;
     paper_nits_ = SdrWhiteNits(mon);
+#else
+    uint32_t disp = app::WindowDisplayId();
+    void* mon = reinterpret_cast<void*>(uintptr_t(disp ? disp : 1));
+    if (mon == hdr_mon_) return;
+    hdr_mon_ = mon;
+    hdr_display_ = false;
+    peak_nits_ = kDefaultPeakNits;
+    paper_nits_ = kDefaultPaperNits;
+#endif
     game::g_hdr_display = hdr_display_;
     LOGR("Display HDR: %s, peak %.0f nits, SDR white %.0f nits", hdr_display_ ? "on" : "off", peak_nits_,
          paper_nits_);
@@ -3295,10 +3444,17 @@ void VulkanBackend::DetectHdr() {
 
 // minimized: the swap chain waits for the window to come back
 void VulkanBackend::ResizeSwap() {
+#ifdef _WIN32
     RECT rc;
     GetClientRect(static_cast<HWND>(app::Window()), &rc);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 0));
+#else
+    int pw = 0, ph = 0;
+    if (app::Window() && !app::WindowMinimized()) app::GetClientPixelSize(pw, ph);
+    uint32_t w = uint32_t(std::max(pw, 0));
+    uint32_t h = uint32_t(std::max(ph, 0));
+#endif
     bool vsync = app::Get().vsync;
     // Windows HDR on: HDR10 either way, SDR is encoded as Windows shows it rather than left to the driver
     bool hdr = hdr_display_;
@@ -3609,7 +3765,11 @@ void VulkanBackend::BlitFrame(VkImageView shown, DXGI_FORMAT rtv) {
 void VulkanBackend::RenderUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplVulkan_NewFrame();
+#ifdef _WIN32
     ImGui_ImplWin32_NewFrame();
+#else
+    ImGui_ImplSDL3_NewFrame();
+#endif
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
@@ -4198,8 +4358,19 @@ bool VulkanSupported() {
         }
         VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         ai.apiVersion = VK_API_VERSION_1_3;
+        std::vector<const char*> exts;
+        uint32_t en = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &en, nullptr);
+        std::vector<VkExtensionProperties> avail(en);
+        vkEnumerateInstanceExtensionProperties(nullptr, &en, avail.data());
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        if (HasExtension(avail, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+            exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        }
         ci.pApplicationInfo = &ai;
+        ci.enabledExtensionCount = uint32_t(exts.size());
+        ci.ppEnabledExtensionNames = exts.data();
         VkInstance instance = VK_NULL_HANDLE;
         if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS) return false;
         LoadInstanceFunctions(instance);

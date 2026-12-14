@@ -6,6 +6,9 @@
 *.exe
 *.obj
 *.o
+*.dylib
+*.app/
+*.dmg
 
 # recompiled code, derived from the game
 /generated/

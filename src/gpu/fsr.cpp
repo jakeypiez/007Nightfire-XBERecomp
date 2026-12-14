@@ -1,5 +1,6 @@
 #include "gpu/fsr.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,6 +11,7 @@
 
 #include <d3d12.h>
 #include <dxgi1_5.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -17,9 +19,11 @@
 #include <filesystem>
 #include <utility>
 
+#ifdef _WIN32
 #include <api/include/dx12/ffx_api_dx12.h>
 #include <framegeneration/include/dx12/ffx_api_framegeneration_dx12.h>
 #include <framegeneration/include/ffx_framegeneration.h>
+#endif
 #include <upscalers/include/ffx_upscale.h>
 
 #include "app/app.h"
@@ -80,19 +84,29 @@ void LogVersion(ffxContext* ctx, const char* what) {
 
 // FSR's for a DXGI_FORMAT, on Vulkan a VkFormat
 uint32_t SurfaceFormat(uint32_t format) {
+#ifdef _WIN32
     if (g_vulkan) return vulkan::SurfaceFormat(format);
     return ffxApiGetSurfaceFormatDX12(DXGI_FORMAT(format));
+#else
+    return vulkan::SurfaceFormat(format);
+#endif
 }
 
 // the backend a context is made on: Direct3D 12's device or Vulkan's
 struct Backend {
+#ifdef _WIN32
     ffxCreateBackendDX12Desc dx12{};
+#endif
 
     ffxApiHeader* Header() {
+#ifdef _WIN32
         if (g_vulkan) return vulkan::Backend();
         dx12.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
         dx12.device = g_device;
         return &dx12.header;
+#else
+        return vulkan::Backend();
+#endif
     }
 };
 
@@ -139,6 +153,7 @@ void Tick(uint64_t index) {
     g_frame_time = ns;
 }
 
+#ifdef _WIN32
 // frame generation for a back buffer, made again when it changes
 bool EnsureGeneration(const Generation& g) {
     bool same = g_generate_w == g.w && g_generate_h == g.h && g_generate_format == g.format;
@@ -185,18 +200,27 @@ ffxReturnCode_t GenerateFrames(ffxDispatchDescFrameGeneration* params, void* ctx
     params->numGeneratedFrames = std::min(params->numGeneratedFrames, g_frames.load());
     return ffxDispatch(static_cast<ffxContext*>(ctx), &params->header);
 }
+#endif
 
 // uav: written by FSR, a storage image on Vulkan
 FfxApiResource Resource(const Image& i, uint32_t state, bool uav = false) {
+#ifdef _WIN32
     if (g_vulkan) return vulkan::Resource(i, state, uav);
     FfxApiResource r = ffxApiGetResourceDX12(i.res, state);
     if (i.format) r.description.format = ffxApiGetSurfaceFormatDX12(DXGI_FORMAT(i.format));
     return r;
+#else
+    return vulkan::Resource(i, state, uav);
+#endif
 }
 
 void Probe() {
     g_sr = Available(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE);
+#ifdef _WIN32
     g_fg = Available(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
+#else
+    g_fg = false;
+#endif
     LOGR("FSR: upscaling %s, frame generation %s", g_sr ? "available" : "unavailable",
          g_fg ? "available" : "unavailable");
 }
@@ -233,6 +257,7 @@ bool UpscaleOn(void* cmd, const Frame& f) {
 // generation off first, as it waits for the swap chain's work on its resources, then its context and the swap chain's
 void EndGeneration(void* swap) {
     g_generated = 0;
+#ifdef _WIN32
     if (!g_swap) return;
     if (g_generate) {
         ffxConfigureDescFrameGeneration off{};
@@ -242,10 +267,14 @@ void EndGeneration(void* swap) {
     }
     Destroy(g_generate);
     Destroy(g_swap);
+#else
+    (void)swap;
+#endif
 }
 
 // with depth and motion readable: their copy for generation, on either renderer's command list
 void PrepareOn(void* cmd, const Frame& f) {
+#ifdef _WIN32
     if (!g_generate) return;
     Tick(f.index);
     ffxDispatchDescFrameGenerationPrepareV2 d{};
@@ -272,6 +301,10 @@ void PrepareOn(void* cmd, const Frame& f) {
     static bool logged = false;
     ffxReturnCode_t r = ffxDispatch(&g_generate, &d.header);
     if (r != FFX_API_RETURN_OK && !std::exchange(logged, true)) LOGE("FSR: generation inputs failed (result %u)", r);
+#else
+    (void)cmd;
+    (void)f;
+#endif
 }
 
 }  // namespace
@@ -332,6 +365,7 @@ bool Upscale(VkCommandBuffer_T* cmd, const Frame& f) { return UpscaleOn(cmd, f);
 
 bool CreateSwapChain(IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND__* hwnd, const DXGI_SWAP_CHAIN_DESC1& d,
                      IDXGISwapChain4** out) {
+#ifdef _WIN32
     if (!g_fg) return false;
     DXGI_SWAP_CHAIN_DESC1 desc = d;
     ffxCreateContextDescFrameGenerationSwapChainVersionDX12 version{};
@@ -352,11 +386,20 @@ bool CreateSwapChain(IDXGIFactory4* factory, ID3D12CommandQueue* queue, HWND__* 
     }
     LogVersion(&g_swap, "frame generation swap chain");
     return true;
+#else
+    (void)factory;
+    (void)queue;
+    (void)hwnd;
+    (void)d;
+    (void)out;
+    return false;
+#endif
 }
 
 void DestroySwapChain(IDXGISwapChain4* swap) { EndGeneration(swap); }
 
 bool CreateSwapChain(const VkSwapchainCreateInfoKHR& info, VulkanSwapChain& sc, VkSwapchainKHR& out) {
+#ifdef _WIN32
     if (!g_fg) return false;
     if (!vulkan::CreateSwapChain(g_swap, info, sc, out)) {
         g_swap = nullptr;
@@ -364,6 +407,12 @@ bool CreateSwapChain(const VkSwapchainCreateInfoKHR& info, VulkanSwapChain& sc, 
     }
     LogVersion(&g_swap, "frame generation swap chain");
     return true;
+#else
+    (void)info;
+    (void)sc;
+    (void)out;
+    return false;
+#endif
 }
 
 void DestroySwapChain(VkDevice dev, const VulkanSwapChain& sc, VkSwapchainKHR swap) {
@@ -372,6 +421,7 @@ void DestroySwapChain(VkDevice dev, const VulkanSwapChain& sc, VkSwapchainKHR sw
 }
 
 void Configure(const Generation& g) {
+#ifdef _WIN32
     if (!g_swap || !EnsureGeneration(g)) return;
     ffxConfigureDescFrameGeneration c{};
     c.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -391,6 +441,9 @@ void Configure(const Generation& g) {
     bool failed = r != FFX_API_RETURN_OK;
     if (failed && !std::exchange(logged, true)) LOGE("FSR: frame generation setup failed (result %u)", r);
     g_generated = (r == FFX_API_RETURN_OK && g.enabled) ? g_frames.load() : 0;
+#else
+    (void)g;
+#endif
 }
 
 void Prepare(ID3D12GraphicsCommandList* cl, const Frame& f) { PrepareOn(cl, f); }

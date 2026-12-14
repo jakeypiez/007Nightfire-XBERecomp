@@ -21,11 +21,32 @@
         {"name": "release", "displayName": "Release", "inherits": "base",
          "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}},
         {"name": "relwithdebinfo", "displayName": "RelWithDebInfo", "inherits": "base",
+         "cacheVariables": {"CMAKE_BUILD_TYPE": "RelWithDebInfo"}},
+        {
+            "name": "macos-base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/out/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang",
+                "CMAKE_CXX_COMPILER": "clang++",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0"
+            },
+            "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin"}
+        },
+        {"name": "macos-debug", "displayName": "macOS Debug", "inherits": "macos-base",
+         "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug", "CMAKE_C_FLAGS_DEBUG": "-O2 -g", "CMAKE_CXX_FLAGS_DEBUG": "-O2 -g"}},
+        {"name": "macos-release", "displayName": "macOS Release", "inherits": "macos-base",
+         "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}},
+        {"name": "macos-relwithdebinfo", "displayName": "macOS RelWithDebInfo", "inherits": "macos-base",
          "cacheVariables": {"CMAKE_BUILD_TYPE": "RelWithDebInfo"}}
     ],
     "buildPresets": [
         {"name": "debug", "configurePreset": "debug"},
         {"name": "release", "configurePreset": "release"},
-        {"name": "relwithdebinfo", "configurePreset": "relwithdebinfo"}
+        {"name": "relwithdebinfo", "configurePreset": "relwithdebinfo"},
+        {"name": "macos-debug", "configurePreset": "macos-debug"},
+        {"name": "macos-release", "configurePreset": "macos-release"},
+        {"name": "macos-relwithdebinfo", "configurePreset": "macos-relwithdebinfo"}
     ]
 }

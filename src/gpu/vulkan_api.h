@@ -1,6 +1,7 @@
 #pragma once
 // Vulkan through vulkan-1.dll, loaded at run time: a PC without it still starts on Direct3D; the SDK's with what
 // FSR's Vulkan backend calls by name
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -13,6 +14,12 @@
 #endif
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_win32.h>
+#else
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+#endif
 
 namespace gpu {
 
@@ -20,6 +27,12 @@ namespace gpu {
     X(vkCreateInstance)                     \
     X(vkEnumerateInstanceExtensionProperties) \
     X(vkEnumerateInstanceVersion)
+
+#ifdef _WIN32
+#define VK_PLATFORM_INSTANCE_FUNCTIONS(X) X(vkCreateWin32SurfaceKHR)
+#else
+#define VK_PLATFORM_INSTANCE_FUNCTIONS(X)
+#endif
 
 #define VK_INSTANCE_FUNCTIONS(X)                   \
     X(vkDestroyInstance)                           \
@@ -34,7 +47,7 @@ namespace gpu {
     X(vkEnumerateDeviceExtensionProperties)        \
     X(vkCreateDevice)                              \
     X(vkGetDeviceProcAddr)                         \
-    X(vkCreateWin32SurfaceKHR)                     \
+    VK_PLATFORM_INSTANCE_FUNCTIONS(X)              \
     X(vkDestroySurfaceKHR)                         \
     X(vkGetPhysicalDeviceSurfaceSupportKHR)        \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)   \

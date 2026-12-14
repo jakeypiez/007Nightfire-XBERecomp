@@ -1,6 +1,10 @@
 #include "d3d/backend_common.h"
 
+#ifdef _WIN32
 #include <wrl/client.h>
+#else
+#include <ctime>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -265,14 +269,23 @@ bool CaptureOn() { return logx::kVerbose; }
 
 void LogPerf() {
     static PerfClock::time_point perf_start = PerfClock::now();
+#ifdef _WIN32
     static uint64_t tsc_start = __rdtsc();
+#else
+    static uint64_t tsc_start = xbe_perf_ticks();
+#endif
     static uint64_t perf_frames = 0;
     perf_frames++;
     double el = PerfMs(perf_start);
     if (el >= 1000.0) {
         Perf& p = g_perf;
         double n = double(perf_frames);
-        double ms_per_tick = el / double(__rdtsc() - tsc_start);
+#ifdef _WIN32
+        uint64_t tsc_now = __rdtsc();
+#else
+        uint64_t tsc_now = xbe_perf_ticks();
+#endif
+        double ms_per_tick = tsc_now > tsc_start ? el / double(tsc_now - tsc_start) : 0.0;
         double draw = double(p.draw_ticks) * ms_per_tick;
         double host = draw + p.clear + p.copy + p.present + p.sync;
         LOGR("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: texture check %.2f, upload %.2f, compile %.2f; "
@@ -298,7 +311,11 @@ void LogPerf() {
              (unsigned long long)p.shaders, (unsigned long long)p.psos);
         g_perf = Perf{};
         perf_start = PerfClock::now();
+#ifdef _WIN32
         tsc_start = __rdtsc();
+#else
+        tsc_start = xbe_perf_ticks();
+#endif
         perf_frames = 0;
     }
 }
@@ -819,6 +836,7 @@ DrawnRect ReadDrawnRect(uint32_t src_rects, uint32_t dst_points, uint32_t i) {
 // a guest coordinate read as unsigned, times the host scale
 UINT ScaleUnsigned(int32_t v, float sc) { return UINT(uint32_t(v) * sc); }
 
+#ifdef _WIN32
 // the output showing monitor mon, false when no adapter has it
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc) {
     ComPtr<IDXGIAdapter1> adapter;
@@ -866,6 +884,7 @@ float SdrWhiteNits(HMONITOR mon) {
     }
     return kDefaultPaperNits;
 }
+#endif
 
 // mode 1 to 3: identity + shift * (identity - simulate)
 std::array<float, 9> ColourBlindMatrix(uint32_t mode) {
@@ -926,7 +945,12 @@ void CaptureShader(CaptureLog& cap, const char* kind, uint64_t key, const std::s
     if (!cap.shaders.insert(key).second) return;
     char name[48];
     snprintf(name, sizeof(name), "%s_%016llX.hlsl", kind, (unsigned long long)key);
-    if (FILE* f = _wfopen((cap.dir / name).c_str(), L"w")) {
+#ifdef _WIN32
+    FILE* f = _wfopen((cap.dir / name).c_str(), L"w");
+#else
+    FILE* f = std::fopen((cap.dir / name).c_str(), "w");
+#endif
+    if (f) {
         fwrite(src.data(), 1, src.size(), f);
         fclose(f);
     }
@@ -942,14 +966,25 @@ std::filesystem::path CaptureFolder() {
 }  // namespace
 
 void StartCapture(CaptureLog& cap) {
+    char stamp[32];
+#ifdef _WIN32
     SYSTEMTIME tm;
     GetLocalTime(&tm);
-    char stamp[32];
     snprintf(stamp, sizeof(stamp), "%02u%02u%02u", tm.wHour, tm.wMinute, tm.wSecond);
+#else
+    std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    snprintf(stamp, sizeof(stamp), "%02d%02d%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+#endif
     std::error_code ec;
     cap.dir = std::filesystem::weakly_canonical(app::ExeDir() / CaptureFolder() / stamp, ec);
     std::filesystem::create_directories(cap.dir, ec);
+#ifdef _WIN32
     cap.file = _wfopen((cap.dir / "frame.txt").c_str(), L"w");
+#else
+    cap.file = std::fopen((cap.dir / "frame.txt").c_str(), "w");
+#endif
     cap.i = cap.rt = 0;
     cap.seen.clear();
     cap.shaders.clear();
@@ -978,7 +1013,11 @@ void CaptureShaders(CaptureLog& cap, const State& s, const Assembled& a, const D
 
 // top down 32 bit
 void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t>& px, uint32_t w, uint32_t h) {
+#ifdef _WIN32
     FILE* f = _wfopen((cap.dir / (std::string(name) + ".bmp")).c_str(), L"wb");
+#else
+    FILE* f = std::fopen((cap.dir / (std::string(name) + ".bmp")).c_str(), "wb");
+#endif
     if (!f) return;
     uint8_t hd[kBmpHeaderBytes] = {'B', 'M'};
     auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
@@ -1361,14 +1400,32 @@ void CasConstants(float shift_x, float shift_y, float out[kCasConstants]) {
     std::copy(p, p + kCasConstants, out);
 }
 
-app::Renderer Renderer(app::Renderer setting) { return setting; }
+app::Renderer Renderer(app::Renderer setting) {
+#ifdef _WIN32
+    return setting;
+#else
+    (void)setting;
+    return app::Renderer::Vulkan;
+#endif
+}
+
+#ifndef _WIN32
+bool D3D12Supported() { return false; }
+std::unique_ptr<Backend> CreateBackend() { return CreateVulkanBackend(); }
+std::unique_ptr<Backend> CreateD3D11Backend() { return CreateVulkanBackend(); }
+#endif
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
+#ifdef _WIN32
     switch (setting) {
         case app::Renderer::D3D11: return CreateD3D11Backend();
         case app::Renderer::Vulkan: return CreateVulkanBackend();
         default: return CreateBackend();
     }
+#else
+    (void)setting;
+    return CreateVulkanBackend();
+#endif
 }
 
 }  // namespace gpu

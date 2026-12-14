@@ -67,4 +67,13 @@ bool PanelKey(int vk);   // the settings panel is bound to this key and no key c
 bool HudKey(int vk);     // the same for the toggle HUD key
 bool TexturesKey(int vk);  // and the toggle texture replacement key
 
+#ifndef _WIN32
+void OnSdlEvent(const void* sdl_event);
+int ScancodeToVk(int scancode);
+bool IsKeyDown(int vk);
+bool IsForeground();
+bool WantsRelativeMouse();
+bool WantsTextInput();
+#endif
+
 }  // namespace input

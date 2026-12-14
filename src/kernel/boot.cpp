@@ -15,7 +15,15 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
 #include <unistd.h>
+#include <SDL3/SDL.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+extern char** environ;
 #endif
 #include "xbe/xbe.h"
 
@@ -234,11 +242,82 @@ void Relaunch(const char* exe) {
     }
     std::_Exit(0);
 #else
+    std::string path;
+#ifdef __APPLE__
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    std::string buf(sz, '\0');
+    if (_NSGetExecutablePath(buf.data(), &sz) == 0) path = buf.c_str();
+#else
     char self[4096] = {};
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
-    std::string path = std::string(self, n > 0 ? size_t(n) : 0);
-    path = path.substr(0, path.find_last_of('/') + 1) + exe;
-    execl(path.c_str(), path.c_str(), nullptr);
+    if (n > 0) path.assign(self, size_t(n));
+#endif
+    if (path.empty()) {
+        LOGE("relaunch: could not resolve self executable path");
+        std::_Exit(1);
+    }
+
+    // Preserve existing arguments (like --instance) while replacing --image, --window, --handover-fd
+    std::vector<std::string> argv_store;
+    argv_store.push_back(path);
+    const auto& cur = app::CommandLineArgs();
+    for (size_t i = 1; i < cur.size(); i++) {
+        if (cur[i] == "--image" || cur[i] == "--window" || cur[i] == "--handover-fd") {
+            i++;  // skip value
+            continue;
+        }
+        if (cur[i] == "--relaunched") continue;
+        argv_store.push_back(cur[i]);
+    }
+    argv_store.push_back("--image");
+    argv_store.push_back(exe);
+    argv_store.push_back("--relaunched");
+
+    if (auto* win = static_cast<SDL_Window*>(app::Window())) {
+        if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED)) {
+            int x = 0, y = 0, w = 0, h = 0;
+            SDL_GetWindowPosition(win, &x, &y);
+            SDL_GetWindowSize(win, &w, &h);
+            if (w > 0 && h > 0) {
+                argv_store.push_back("--window");
+                argv_store.push_back(std::to_string(x) + "," + std::to_string(y) + "," + std::to_string(x + w) + "," +
+                                     std::to_string(y + h));
+            }
+        }
+    }
+
+    xnet::CloseSockets();
+
+    int pipefd[2] = {-1, -1};
+    bool has_pipe = (pipe(pipefd) == 0);
+    if (has_pipe) {
+        fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+        // keep pipefd[1] inherited by child so it signals readiness (or EOF on exit)
+        argv_store.push_back("--handover-fd");
+        argv_store.push_back(std::to_string(pipefd[1]));
+    }
+
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(argv_store.size() + 1);
+    for (std::string& s : argv_store) argv_ptrs.push_back(s.data());
+    argv_ptrs.push_back(nullptr);
+
+    pid_t pid = 0;
+    g_relaunching = true;
+    int err = posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv_ptrs.data(), environ);
+    if (err == 0 && has_pipe) {
+        close(pipefd[1]);
+        pollfd pfd{pipefd[0], POLLIN, 0};
+        poll(&pfd, 1, 15000);
+        close(pipefd[0]);
+    } else {
+        if (has_pipe) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
+        if (err != 0) LOGE("relaunch: posix_spawn failed for %s (%d)", exe, err);
+    }
     std::_Exit(0);
 #endif
 }
